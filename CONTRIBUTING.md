@@ -1,6 +1,4 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+# Contributor guide
 
 ## Project Overview
 
@@ -371,7 +369,13 @@ Client-level settings (timeouts, proxy) live in `TransportSettings` instead. Use
 The build manages different dependency versions for Scala 2.12, 2.13, and 3.2:
 - Play JSON: 2.8.2 (Scala 2.12/2.13), 2.10.0-RC6 (Scala 3.2)
 - Akka Stream: 2.6.20, on Scala 2.13 2.6.21 (what play-ws 2.2.18 brings; not 2.6.1 on Scala 2.12: its akka-protobuf-v3 POM pulls protobuf-java
-  3.10.0); Akka HTTP 10.5.3 (ws-client-play-akka-stream only; BUSL-1.1 licensed)
+  3.10.0); Akka HTTP 10.5.3 (ws-client-play-akka-stream only; published under BUSL-1.1, but its
+  license file's Change Date, 2026-10-16, has passed - Apache 2.0 applies to that version now).
+  The Akka flavor is kept for historical reasons: it stays on Akka 2.6 (the last Apache-2.0
+  line, 2.6.21 final) and never moves to Akka 2.7+ / Akka HTTP 10.4+ (published under BUSL-1.1,
+  a commercial license for production use; each release turns Apache 2.0 three years after it
+  was published, but every maintained release is BUSL); users are pointed to the Pekko flavor or the jdk / zio-http /
+  sttp engines (`docs/compatibility.md`, "The Akka flavor is kept for historical reasons")
 - Play WS (Akka): 2.1.11 (Scala 2.12), 2.2.18 (Scala 2.13, since 1.2.0), 2.2.0-M2 (Scala
   3.2) - all three on the shaded AsyncHttpClient / Netty jar of 2.2.18 since 1.3.0 (Java 11+)
 - Scala 2.13.18 (play-ws 2.2.18 depends on that scala-library; SIP-51). `semanticdbVersion` is
@@ -561,15 +565,25 @@ generous timeouts (the fs2 100,000-element concat run: 1 s locally, over 15 s on
 
 #### State of the formalization (2026-11-27) - continue from here
 
+The README's "Verification" section holds the proved statements and a generated table of how
+many shipped lines each layer is about (`formal/coverage.py`, standard library only: units are
+files or members found by regex - a unit that moves makes it fail, update its row; `--write`
+regenerates the block between the `verification-stats` markers, never edit it by hand; a plain
+run checks it and is NOT in CI - every edit of a listed unit changes a line count, so
+regenerate before a release or after a change to the verified units). The numbers live in the
+README block only - never copy them into another file (they drift). A unit is found by its
+first line: a unit that grows, or a member added to a class row (the framers), is counted
+without notice - re-read the rows when the verified code changes.
+
 Last full run (20 cores, JDK 17), everything passes: small-scope specs at the default scopes
 (framing about 130,000 cases, 5 s; operators 38,740 pipelines per backend, 20 s) and at the
 audit scopes (framing length 6: about 590,000 cases; operators depth 3: 364,164 pipelines per
 backend, 2 minutes - manual, not in CI); calls 698,275 plans per interpreter (30 s);
-Lincheck 35 scenarios x 1000 interleavings (the 25 of 1.2.x: 398 s; the 8 of a call's run: 70
+Lincheck 36 scenarios x 1000 interleavings (the 25 of 1.2.x: 398 s; the 9 of a call's run: 87
 s; the 2 of the neutral preflight: 7 s);
-TLC 32 configurations + 35 mutants, about 11 minutes, 16 with `--slow` (state counts in
+TLC 36 configurations + 41 mutants, about 10 minutes, 18 with `--slow` (state counts in
 `formal/tla/README.md`); the fs2 pull bridge small-scope spec 3 s;
-Lean (2026-11-27): 53 headline theorems, standard axioms only, build from scratch 30 s; the
+Lean (2026-11-27): 54 headline theorems, standard axioms only, build from scratch 30 s; the
 conformance check 5 targets x 500,000 cases (framing 313 s - four backends and the engines' stage -, url 17 s, frame 10 s, multipart 6 s,
 lib 3 s), the default 5 x 20,000 about 50 s; `leanExtract --check` covers the call model, the
 five extracted pieces and the two pins; the call plan trees: 895,400 plans of depth 3 +
@@ -583,11 +597,11 @@ Coverage per subject (`-` = nothing):
 | operators on neutral / Akka / fs2 / ZIO | `OperatorSmallScopeSpec` (20 sources, 44 operators) | - | - | - |
 | `TransformPublisher` (two chained) | - | 5 | `TransformChain`: 4 configs + `Legacy`, 3 mutants | - |
 | `CursorPublisher` | - | 4 x sync / async cursor, + 1 with `SubscriberCursor` | `CursorDrain`: 2 configs, 4 mutants | - |
-| `SubscriberCursor` | - | 2 x sync / async cursor, + the one above | `SubscriberCursor`: 5 configs, 7 mutants | - |
-| `AsyncBroadcastHub` | - | 5 | `BroadcastHub`: 10 configs (2 slow), 7 mutants | - |
+| `SubscriberCursor` | - | 2 x sync / async cursor, + the one above | `SubscriberCursor`: 6 configs, 7 mutants | - |
+| `AsyncBroadcastHub` | - | 5 | `BroadcastHub`: 11 configs (3 slow), 8 mutants | - |
 | `ZioCursor` | - | 2 (loop bound 100,000) | `ZioCursor`: 1 config, 2 mutants | - |
 | the fs2 pull bridge (`Fs2Compiler.cursorStream`) | `Fs2PullBridgeSpec` (every scripted cursor of up to 4 steps x full / `take(k)` / interrupt; planted bugs fail it) | - | - | - |
-| `AsyncCall` (`CallFiber`, `ZioCallCompiler`) | `CallSmallScopeSpec` (25 leaves, 30 operators, 2 interpreters); `CallTreeSpec` (plan trees + a cancel at the first gate, 2 interpreters + the machine) | 8 (cancel / timer / traverse failure vs completion; a race; a stream fold; `fromCall`'s cursor) | `CallTimeout` (the timeout race, 3 configs, 5 mutants), `CallTraverse` (4 configs, 5 mutants) | `machine_correct`: the run loop's frame-stack machine ends with `denote`, for every plan, and `stack_bounded`: never more frames than the plan's nesting depth - the model EXTRACTED from the Scala the tests run |
+| `AsyncCall` (`CallFiber`, `ZioCallCompiler`) | `CallSmallScopeSpec` (25 leaves, 30 operators, 2 interpreters); `CallTreeSpec` (plan trees + a cancel at the first gate, 2 interpreters + the machine) | 9 (cancel / timer / traverse failure vs completion and vs a parent cancel; a race; a stream fold; `fromCall`'s cursor) | `CallTimeout` (the timeout race, 3 configs, 6 mutants), `CallTraverse` (4 configs, 7 mutants), `ZioTimeoutWait` (2 configs, 2 mutants) | `machine_correct`: the run loop's frame-stack machine ends with `denote`, for every plan, and `stack_bounded`: never more frames than the plan's nesting depth - the model EXTRACTED from the Scala the tests run |
 | the neutral preflight (`NeutralRunner.startPreflight`) | - | 2 (a cancel racing the first element / the start: nothing held) | `PreflightHandover`: 2 configs (1 expected violation: the documented window), 2 mutants | - |
 | `WireFormat.encodeQueryComponent` / `url` | - | - | - | = RFC 3986 for every text; a strict reader takes back the params (base without `#`); EXTRACTED from the shipped Scala |
 | `MultipartParams` | - | - | - | = WHATWG encoding; a value never leaves its parameter; backslash vs RFC 9110 shown; EXTRACTED from the shipped Scala |
@@ -600,11 +614,22 @@ What a pass does NOT say (the known gaps, most valuable first):
    scope has no `via(pipe)` / `zipVia`, `concurrently`, `preflight`, `guaranteeCase`, hub or
    publisher leaf. Next: a second observation - (elements, end, hook calls) under a cancel
    after k elements - on the same scope.
-2. The hub and the cursor specs are small: `BroadcastHub` has at most 2 consumers and 2
-   elements, `SubscriberCursor` 3 - 5 elements; the configurations that add an outside
-   `shutdown()` / `cancel()` to TWO consumers are `slow` (1.5 and 2.2 million states) and have
-   one `next()` per consumer, a single consumer has two. Their liveness is `AllDone` + deadlock
-   freedom, with weak fairness of every process.
+2. The hub and the cursor specs are small: `BroadcastHub` has at most 2 consumers and 4
+   elements (a two-slot buffer only in `BroadcastHubBuffer`, slow), `SubscriberCursor` 3 - 6
+   elements; the configurations that add an outside `shutdown()` / `cancel()` to TWO consumers
+   are `slow` (2.9 and 2.2 million states - no SYMMETRY since 2026-11-30: it is unsafe with the
+   liveness property) and have one `next()` per consumer, a single consumer has two. Their
+   liveness is `AllDone` + deadlock freedom, with weak fairness of every process. Steps merged
+   or left out, from the 2026-11-30 review (each a place a race could hide): `SubscriberCursor`
+   D3 reads `cancelPending` and takes `pendingRequests` in one step, and a throwing `request`,
+   a rejecting `ec` and `failBeforeSubscription` are not modelled; the hub's PU2 folds
+   `Cursors.pull` into the locked step and Q5 runs the refill inline; `CallTimeout` D1 merges
+   the child's cancel check with `LateScope.enter` and models one Future and one scope;
+   `CallTraverse` does not model `f` running for a launch that is then refused. Review
+   history: the first `CallTraverse` assumed "the children ended" on the cancel path instead
+   of checking it, which hid a real defect (fixed, `CallTraverseM6`); `check.sh` reported a
+   mutant whose patch no longer applied as passing (fixed: it fails, and an `invariant:<Name>`
+   outcome names the invariant).
 3. Nothing ties a TLA+ label to the code but review, and Lincheck checks no liveness. Each
    spec'd class has model-check scenarios for the same races - keep that pairing for every new
    spec (a spec without a model check of the real class, or the reverse, is half a result).
@@ -613,10 +638,16 @@ What a pass does NOT say (the known gaps, most valuable first):
    output is checked end to end by sampling, and a mistranslation that changes a modelled
    property fails a proof), the decisions named in the generated files, and the hand-written
    stage drivers of the framers (`ExtractedDrivers.lean`, pinned: a change fails the pin check,
-   the link is sampled by the conformance check). `parseFrame`'s JSON parse and its error
+   the link is sampled by the conformance check). The pins are `ByteFraming.delimiter` and
+   `TransformPublisher` only: how each backend runs a `stateful` node and the engines'
+   transformer plumbing are unpinned (conformance sampling only). `parseFrame`'s JSON parse and its error
    mapping are not modelled; Java strings with unpaired surrogates are outside the text
    models. The framers' `Int` arithmetic and array accesses are proved safe (the checked
-   extraction) for inputs of at most `Int.MaxValue - 8` bytes; the pure pieces work on texts
+   extraction) for inputs of at most `Int.MaxValue - 8` bytes IN TOTAL - and every framer
+   theorem takes that bound: a long-lived stream past 2 GiB is outside the proofs, although
+   both framers compact their buffer (proving the bound on the buffered bytes instead is
+   open). `Bytes` is modelled as its content (offset 0): `arraycopy`'s source bounds for a
+   sliced chunk are not checked. The pure pieces work on texts
    and need no arithmetic bound; `concatChecked`'s overflow branch (two arrays beyond
    `Int.MaxValue` together) is untestable - the allocation fails first. A multipart name with a backslash goes out as it is (as browsers
    send it), which an RFC 9110 quoted-string reader takes as an escape (proved witnesses in
@@ -898,10 +929,9 @@ Style" and Odersky's "Lean Scala".
   `WsRequestContext.extraParams`) and percent-encodes them - the Play engines since 1.1.5
   (`PlayWSClientEngine.encodeQueryComponent`, RFC 3986: `%20` for a space), the jdk engine
   RFC 3986 too since 1.2.0 (`WireFormat.url`; form encoding, `+`, up to 1.1.5). Up to 1.1.4 the Play engines passed them verbatim: a `#`
-  cut the query off (Pinecone `fetch(ids)` with `doc#0` came back empty), `&` / `=` split a
+  cut the query off (for example, in the ID `doc#0`), `&` / `=` split a
   value. A query written into the endpoint string is not a parameter - the caller encodes it.
-  The Play engines send it byte for byte (openai-scala's SigV4-signed Bedrock GETs build their
-  query there: the sent query must match the signed one); sttp / pekko-http / zio-http
+  The Play engines send it byte for byte, which preserves the query in a signed request; sttp / pekko-http / zio-http
   re-encode it (`a%2Fb%20c` goes out as `a/b+c`, zio-http `a%2Fb+c` - pre-existing). zio-http
   also re-encodes the PATH: `URL.decode` stores decoded segments and zio-http's Netty encoder
   (`URL.encodeHttpPath`) re-encodes each one, keeping only unreserved, `*`, `:`, `@` - every
@@ -936,13 +966,13 @@ Style" and Odersky's "Lean Scala".
   `.mapError(mapHttpStatusErrors)` on engine-level calls. The default `handleErrorCodes` of
   non-streamed calls throws the same structured exception. The akka/pekko `handleException`
   (shared core-akka `StreamFailures`, used by the Play stream and pekko-http engines) passes
-  Cequence exceptions through unwrapped. SSE comment lines (`:`-first keep-alives such as
-  OpenRouter's `: OPENROUTER PROCESSING` or OpenAI's bare `:`) and blank frames are ignored by the
+  library exceptions through unwrapped. SSE comment lines (keep-alives such as
+  `: processing` or a bare `:`) and blank frames are ignored by the
   shared `JsonStreamFrames.parseFrame` (result `Skip`, since 1.1.3 - a comment-only frame used to
   fail the stream as non-JSON) on every engine. An SSE event is a frame with a line STARTING with
   `data:` (with or without the space after the colon; never matched mid-line): its comment lines
   are dropped, CR / CRLF line breaks are normalized, the payload is everything after the prefix;
-  a frame without such a line is a raw payload (Gemini array framing) parsed as is after its
+  a frame without such a line is a raw payload (array framing) parsed as is after its
   leading comment lines; `[DONE]` is matched after trim. Still
   frame-level, not a full SSE parser: multi-line `data:` events are not joined, field lines after
   the data line are not dropped, and the frame delimiter stays `\n\n` by default (servers that
@@ -951,7 +981,7 @@ Style" and Odersky's "Lean Scala".
   `TestServers.repeatedHeaders`): sttp adds each repeat with `DuplicateHeaderBehavior.Add` (its
   default `header(k, v)` REPLACES), zio-http joins them into one field (`joinRepeated`: `, `,
   `; ` for Cookie - its Netty conversion `set`s every name but a few response headers). Up to
-  1.2.0 both sent only the last value (Anthropic's per-flag `anthropic-beta` lines). EXCEPT
+  1.2.0 both sent only the last value for repeated feature-flag headers. EXCEPT
   Content-Type, single-valued: last value wins on every engine (jdk `setHeader`, pekko-http
   `.lastOption`, sttp Replace - its JDK backend sends only the FIRST Content-Type -, zio-http
   `joinRepeated`, Play keeps only the last before `addHttpHeaders` - Play WS uses the FIRST, so
@@ -1046,8 +1076,7 @@ Style" and Odersky's "Lean Scala".
 - Public names of the stream layer must not clash with Akka / Pekko / ZIO / fs2 names a user
   imports next to ours (wildcard imports): `AsyncBroadcastHub`, `AsyncScheduler`,
   `AsyncCancellable`, `ByteFraming` (not `BroadcastHub`, `Scheduler`, `Cancellable`,
-  `Framing`) - renamed before the 1.2.0 release, with the main downstream consumer's
-  agreement. Bridge diagnostics are scoped only (`StreamDiagnostics.counted`); there is no
+  `Framing`) - renamed before the 1.2.0 release. Bridge diagnostics are scoped only (`StreamDiagnostics.counted`); there is no
   JVM-wide counter
 - Restricted headers (since 1.2.0): `java.net.http` throws for headers it sets itself (`Host`,
   `Connection`, ...). The jdk engine and the sttp engine ON ITS OWN JDK BACKEND
