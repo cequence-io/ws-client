@@ -12,7 +12,8 @@ drivers are hand-written (the stages are not extractable) and pinned to the Scal
 the framers; what they run is the EXTRACTED code.
 
 A loop of the extracted code takes its `fuel` from the caller: the drivers give each call
-`fuelFor`, which the refinement theorems (`Framing/Refinement.lean`) show is enough - the
+`fuelFor`, which the refinement theorems (`Framing/ByteFramingRefinement.lean`,
+`Framing/EngineFramerRefinement.lean`) show is enough - the
 result is never `outOfFuel`. `outOfFuel` is its own ending so that a conformance run shows a
 too small bound instead of hiding it.
 -/

@@ -366,4 +366,23 @@ theorem machine_result (p : Plan) {c : Config} (h : Steps (init p) c) (hend : st
   subst this
   exact hr'
 
+private theorem remaining_steps {a c d : Config} (h : Steps a c)
+    (run : Steps a d) (ended : step d = none) : Steps c d := by
+  induction h with
+  | refl => exact run
+  | cons h _ ih =>
+    cases run with
+    | refl => rw [ended] at h; cases h
+    | cons h' tail =>
+      rw [h] at h'
+      cases h'
+      exact ih tail
+
+/-- After any finite prefix, even inside a nested hook, the remaining machine steps
+lead to the specified result and complete hook log. -/
+theorem reachable_finishes (p : Plan) {c : Config} (h : Steps (init p) c) :
+    ∃ d, Steps c d ∧ step d = none ∧ result d = denote p := by
+  obtain ⟨d, run, ended, outcome⟩ := machine_correct p
+  exact ⟨d, remaining_steps h run ended, ended, outcome⟩
+
 end WsClientProofs.Calls

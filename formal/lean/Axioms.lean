@@ -58,6 +58,8 @@ open WsClientProofs.Calls in
 open WsClientProofs.Calls in
 #print axioms machine_result
 open WsClientProofs.Calls in
+#print axioms reachable_finishes
+open WsClientProofs.Calls in
 #print axioms eval_stack
 open WsClientProofs.Calls in
 #print axioms stack_bounded

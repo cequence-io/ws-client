@@ -7,6 +7,10 @@ parameter encoding and SSE frame parsing. Where the other verification layers (s
 sample of interleavings, a theorem here holds for every input - every byte string, every
 chunking, every Unicode text.
 
+In the sequential call model, `reachable_finishes` proves that every reachable intermediate
+configuration can finish with the specified outcome and hook log, including a configuration
+inside a nested hook. The proof uses determinism and termination of the extracted machine.
+
 ## What is proved about what
 
 Each piece has three parts:
@@ -72,7 +76,7 @@ per chunk then `onUpstreamComplete`; the first exception fails the stream) - two
 hand-written drivers (`Framing/ExtractedDrivers.lean`), each PINNED to the Scala it models:
 `pins.txt` records the SHA-256 of the member's tokens (white space and comments left out) and
 `sbt "leanExtract --check"` fails when it changed - re-read the driver, then renew the pin with
-`sbt "leanExtract --pin"`. The link between the shipped framers and the Lean is checked end to
+`sbt "leanExtract --pin"`. The pins cover those two members only: how each backend runs a `stateful` node (the neutral interpreter, Akka, fs2, ZIO), the engines' `StreamTransformer` / `Output` plumbing and their wiring of the framer are not pinned - a change there is caught only by the sampled conformance run. The link between the shipped framers and the Lean is checked end to
 end by `sbt leanConformance`: every case through the Scala code - `ByteFraming.delimiter`'s
 stage on four backends (neutral, Akka, fs2, ZIO: the first is the reference, fs2 and ZIO must be
 identical, Akka identical or, on a failure, a prefix with the same ending - its stages fail
