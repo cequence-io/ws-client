@@ -115,7 +115,13 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
       // the run is started and its cancel registered in one uninterruptible step
       ZIO.uninterruptibleMask { restore =>
         ZIO.attempt(BridgeCounter.withCounter(bridges)(foreign.start())).flatMap { run =>
-          restore(ZIO.fromFuture(_ => run.result)).onInterrupt(ZIO.succeed(run.cancel()))
+          ZIO
+            .attempt(java.util.Objects.requireNonNull(run.result, "Native call result"))
+            .foldZIO(
+              error => ZIO.attempt(run.cancel()).ignore *> ZIO.fail(error),
+              result =>
+                restore(ZIO.fromFuture(_ => result)).onInterrupt(ZIO.succeed(run.cancel()))
+            )
         }
       }
   }
@@ -209,7 +215,9 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
       a => child(f(Success(a)))
     )
 
-  // ZIO's clock takes any limit. The upstream runs on a fiber of its own. Without `onLate` the
+  // ZIO's clock takes any limit. The upstream runs on a fiber of its own - interruptible
+  // whatever the status of the caller: a timeout inside a termination hook (which runs
+  // uninterruptibly) still stops its upstream when the limit passes. Without `onLate` the
   // loser is interrupted - and waited for. With it, when the limit passes, a loser with a
   // Future in flight (LateScope) is left to finish and reported; any other is interrupted,
   // and reported if it still ended with an outcome of its own
@@ -230,9 +238,8 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
       case None =>
         ZIO.uninterruptibleMask { restore =>
           for {
-            fiber <- restore(up).forkDaemon
-            raced <- restore(fiber.await.timeout(Duration.fromScala(limit)))
-              .onInterrupt(fiber.interrupt)
+            fiber <- ZIO.interruptible(up).forkDaemon
+            raced <- restore(awaitWithin(fiber, limit)).onInterrupt(fiber.interrupt)
             result <- raced match {
               case Some(exit) => fiber.inheritAll *> ZIO.suspendSucceed(exit)
               case None       => fiber.interrupt *> timedOut
@@ -256,12 +263,13 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
         ZIO.uninterruptibleMask { restore =>
           val scope = new LateScope
           for {
-            fiber <- ZioCallCompiler.lateScopes.locallyWith(scope :: _)(restore(up)).forkDaemon
-            raced <- restore(fiber.await.timeout(Duration.fromScala(limit)))
-              .onInterrupt(fiber.interrupt)
+            fiber <- ZioCallCompiler.lateScopes
+              .locallyWith(scope :: _)(ZIO.interruptible(up))
+              .forkDaemon
+            raced <- restore(awaitWithin(fiber, limit)).onInterrupt(fiber.interrupt)
             result <- raced match {
               case Some(exit) =>
-                ZIO.suspendSucceed(exit)
+                fiber.inheritAll *> ZIO.suspendSucceed(exit)
               case None if scope.lockIfIdle() =>
                 fiber.interrupt.flatMap(report) *> timedOut
               case None =>
@@ -271,6 +279,26 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
         }
     }
   }
+
+  // the upstream's exit, or None once `limit` passed - also in an uninterruptible region,
+  // where ZIO's own `timeout` waits for its loser (the await) to end: the timer and the
+  // watcher are interruptible fibers of their own, and both are stopped when this ends
+  private def awaitWithin[A](
+    fiber: Fiber[Throwable, A],
+    limit: FiniteDuration
+  ): UIO[Option[Exit[Throwable, A]]] =
+    ZIO.uninterruptibleMask { restore =>
+      for {
+        decided <- Promise.make[Nothing, Option[Exit[Throwable, A]]]
+        timer <- ZIO
+          .interruptible(ZIO.sleep(Duration.fromScala(limit)) *> decided.succeed(None))
+          .forkDaemon
+        watcher <- ZIO
+          .interruptible(fiber.await.flatMap(exit => decided.succeed(Some(exit))))
+          .forkDaemon
+        raced <- restore(decided.await).ensuring(timer.interrupt *> watcher.interrupt)
+      } yield raced
+    }
 
   // a hook's call runs outside the late scopes (it is never stopped)
   private def hook(

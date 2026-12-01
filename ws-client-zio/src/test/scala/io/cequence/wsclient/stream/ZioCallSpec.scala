@@ -46,6 +46,20 @@ class ZioCallSpec extends AnyWordSpec with Matchers with ZioTestSupport {
 
   "toZIO" should {
 
+    "release a foreign native run whose result accessor throws" in {
+      val error = new Boom("result")
+      val cancels = new AtomicInteger()
+      val native = new NativeCall[Int] {
+        override def backend: String = "test"
+        override def start(): CallRun[Int] = new CallRun[Int] {
+          override def result: Future[Int] = throw error
+          override def cancel(): Unit = { cancels.incrementAndGet(); () }
+        }
+      }
+      failure(AsyncCall.fromNative(native)) shouldBe error
+      cancels.get shouldBe 1
+    }
+
     "give back the same effect for a ZIO leaf" in {
       val effect: Task[Int] = ZIO.succeed(1)
       effect.toAsyncCall.toZIO should be theSameInstanceAs effect
@@ -254,6 +268,25 @@ class ZioCallSpec extends AnyWordSpec with Matchers with ZioTestSupport {
       unsafeRun(ZIO.succeed(1).toAsyncCall.timeout(5.seconds).toZIO) shouldBe 1
     }
 
+    "time out inside a termination hook (which runs uninterruptibly), as on Future" in {
+      // the hook's timeouts must stop their upstreams: before the fix each waited 10 s
+      val outcomes = new ConcurrentLinkedQueue[String]()
+      val call = AsyncCall.successful(1).guaranteeCase { _ =>
+        val slow = ZIO.sleep(zio.Duration.fromSeconds(10)).toAsyncCall
+        val plain = slow.timeout(100.millis).attempt
+        val late = slow.timeout(100.millis, new Boom("limit"), _ => (), _ => ()).attempt
+        plain.zip(late).map { case (a, b) =>
+          outcomes.add(a.left.map(_.getClass.getSimpleName).toString)
+          outcomes.add(b.left.map(_.getMessage).toString)
+          ()
+        }
+      }
+      val start = System.nanoTime()
+      unsafeRun(call.toZIO) shouldBe 1
+      (System.nanoTime() - start).nanos should be < 5.seconds
+      outcomes.asScala.toList shouldBe List("Left(TimeoutException)", "Left(limit)")
+    }
+
     "wait for the upstream of an interrupted timeout: its hooks run first, innermost first" in {
       // ZIO's own `timeout` interrupts its loser in the background: the outer hook would run
       // before the inner one (found by the plan trees of verification's CallTreeSpec)
@@ -307,6 +340,24 @@ class ZioCallSpec extends AnyWordSpec with Matchers with ZioTestSupport {
       val ref = Unsafe.unsafe(implicit unsafe => FiberRef.unsafe.make("outside"))
       val call = ref.get.toAsyncCall.timeout(5.seconds, new Boom("limit"), _ => (), _ => ())
       unsafeRun(ref.locally("inside")(call.toZIO)) shouldBe "inside"
+    }
+
+    "inherit the upstream FiberRefs when it wins either timeout, on success or failure" in {
+      val ref = Unsafe.unsafe(implicit unsafe => FiberRef.unsafe.make(0))
+      for {
+        withLate <- List(false, true)
+        fails <- List(false, true)
+      } {
+        val outcome = if (fails) ZIO.fail(new Boom("upstream")) else ZIO.unit
+        val call = (ref.set(1) *> outcome).toAsyncCall
+        val timed =
+          if (withLate)
+            call.timeout(1.minute, new Boom("limit"), _ => (), _ => ())
+          else call.timeout(1.minute)
+        val (result, observed) = unsafeRun(timed.toZIO.either.zip(ref.get))
+        result.left.map(_.getMessage) shouldBe (if (fails) Left("upstream") else Right(()))
+        observed shouldBe 1
+      }
     }
 
     "with onLate: interrupt the loser's fiber when the caller is interrupted" in {

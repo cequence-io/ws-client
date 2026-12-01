@@ -308,7 +308,7 @@ class ZioCallStreamsSpec extends AnyWordSpec with Matchers with ZioTestSupport {
             exit <- fiber.interrupt
             _ <- exit match {
               case Exit.Success(handedOver) =>
-                // it completed first: the stream is ours - cancel it by running nothing
+                // it completed first: the stream is ours - run its first element and stop
                 handedOver.toZStream.take(1).runDrain
               case Exit.Failure(_) => ZIO.unit
             }

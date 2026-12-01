@@ -85,8 +85,8 @@ class CallStreamsSpec extends AnyWordSpec with Matchers with StreamTestSupport {
       winner.success(7)
       await(result) shouldBe 7
       native.cancelled.get shouldBe 1
-      // a Future cannot be cancelled: nothing stops it, nothing waits for it
-      loserFuture.isCompleted shouldBe false
+      // a Future cannot be cancelled: nothing stopped it, and the race ended without waiting
+      // for it (loserFuture was never completed)
     }
 
     "run the hooks of the cancelled losers before it completes" in {

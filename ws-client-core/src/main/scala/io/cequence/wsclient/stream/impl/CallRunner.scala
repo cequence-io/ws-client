@@ -222,7 +222,16 @@ private[wsclient] final class CallFiber(
               Nil
             }
           )
-          run.result.onComplete(outcome => suspension.complete(signalOf(outcome)))(Trampoline)
+          try
+            run.result
+              .onComplete(outcome => suspension.complete(signalOf(outcome)))(Trampoline)
+          catch {
+            // A third-party run can throw while exposing its Future. Release it and unwind
+            // the suspended call so the failure and its termination hooks reach the caller.
+            case NonFatal(e) =>
+              ignoreFailure(run.cancel())
+              suspension.complete(new Err(e))
+          }
           checkCancelled(suspension)
           null
       }
@@ -546,7 +555,11 @@ private[wsclient] final class CallFiber(
       }
     }
 
-    /** Cancels the running children; they are returned to be waited for. */
+    /**
+     * Cancels the children that have not ended; they are returned to be waited for. That
+     * includes the ones a failure already cancelled: a parent cancel that comes while the
+     * failure waits for them must wait for them too (cancelling a run twice is a no-op).
+     */
     def cancelAll(): List[CallFiber] = {
       val children = synchronized(drainLocked())
       children.foreach(_.cancel())
@@ -555,9 +568,8 @@ private[wsclient] final class CallFiber(
 
     // runs on the run's ec: the parent's loop, or a child's completion (in its loop)
     private def launch(index: Int): Unit = {
-      val call =
-        try f(inputs(index))
-        catch { case NonFatal(e) => FailedCall(e) }
+      // Building the call can itself start work. Only an admitted child evaluates the callback.
+      val call = DeferCall(() => f(inputs(index)))
       val child = new CallFiber(call, ec, bridges, lateScopes)
       val added = synchronized(!finished && running.add(child))
       if (added) {
@@ -604,12 +616,13 @@ private[wsclient] final class CallFiber(
       if (next >= 0) launch(next)
     }
 
+    // no further child starts; the children that have not ended (they stay in `running` until
+    // they do - `ended` removes them)
     private def drainLocked(): List[CallFiber] = {
       finished = true
       val children = List.newBuilder[CallFiber]
       val it = running.iterator()
       while (it.hasNext) children += it.next()
-      running.clear()
       children.result()
     }
   }

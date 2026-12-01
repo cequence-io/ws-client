@@ -294,7 +294,7 @@ object AsyncCall {
    * nothing cancels a value nobody received. Race the requests that deliver heads, not the
    * calls that yield streams.
    */
-  def firstCompletedOf[A](calls: Seq[AsyncCall[A]]): AsyncCall[A] = {
+  def firstCompletedOf[A](calls: Seq[AsyncCall[A]]): AsyncCall[A] = defer {
     val racers = calls.toVector
     if (racers.isEmpty)
       FailedCall(new NoSuchElementException("firstCompletedOf without calls"))
