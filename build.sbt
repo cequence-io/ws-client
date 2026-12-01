@@ -16,7 +16,7 @@ ThisBuild / description := "Generic WebServices client library for Scala with pl
 
 ThisBuild / organization := "io.cequence"
 ThisBuild / scalaVersion := scala213
-ThisBuild / version := "1.3.0-SNAPSHOT"
+ThisBuild / version := "1.3.0"
 ThisBuild / isSnapshot := version.value.endsWith("-SNAPSHOT")
 ThisBuild / crossScalaVersions := List(scala212, scala213, scala32)
 
@@ -36,16 +36,10 @@ ThisBuild / scmInfo := Some(
 
 ThisBuild / developers := List(
   Developer(
-    "bburdiliak",
-    "Boris Burdiliak",
-    "boris.burdiliak@cequence.io",
-    url("https://cequence.io")
-  ),
-  Developer(
-    "bnd",
-    "Peter Banda",
-    "peter.banda@protonmail.com",
-    url("https://peterbanda.net")
+    "ws-client",
+    "ws-client maintainers",
+    "",
+    url("https://github.com/cequence-io/ws-client")
   )
 )
 
