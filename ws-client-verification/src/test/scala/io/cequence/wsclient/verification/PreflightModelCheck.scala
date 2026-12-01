@@ -11,8 +11,9 @@ import scala.util.{Failure, Success}
  * The neutral preflight (`NeutralRunner.startPreflight`, the `RunPreflight` call) against its
  * contract: a preflight that is cancelled before it completed holds NOTHING - the request it
  * sent is aborted - and one that completed hands its stream over, uncancelled, to its caller.
- * Never both, never neither: a cancel racing the first element must leave the cursor either
- * cancelled (the result is a cancellation) or in the stream the result carries.
+ * Never neither: a cancel racing the first element must leave the cursor cancelled or in the
+ * stream the result carries. Both may happen - a cancel that took the cursor just before the
+ * hand-over - but only to a caller that cancelled, which discards the stream.
  *
  * The first element comes from a thread of its own, `cancel()` from another, and the
  * preflight's own start from a third (`ThreadPerTask`): the checker interleaves the start, the

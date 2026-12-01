@@ -141,8 +141,9 @@ object LeanExtract {
    * of the jdk / zio-http engines - is not extractable): each is PINNED to the Scala it models
    * \- the hash of the member's tokens, white space and comments left out, is recorded in
    * `formal/lean/pins.txt`. A change to the member fails `leanExtract --check` until the
-   * driver is re-read and the pin is renewed on purpose (`leanExtract --pin`) - no silent
-   * drift between code and model.
+   * driver is re-read and the pin is renewed on purpose (`leanExtract --pin`). Only these
+   * members are pinned: how a backend runs a `stateful` node, and the engines' transformer
+   * plumbing, are checked by the sampled conformance run only.
    */
   private final case class Pin(
     id: String,

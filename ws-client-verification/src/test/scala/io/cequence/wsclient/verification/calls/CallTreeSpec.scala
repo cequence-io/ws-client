@@ -88,23 +88,23 @@ class CallTreeSpec extends AnyWordSpec with Matchers {
 
   private def zioObs(plan: Plan): Obs = {
     val ctx = new Ctx
-    val future =
-      Unsafe.unsafe(implicit unsafe =>
-        runtime.unsafe.runToFuture(toCall(plan, ctx).toZIO.exit)
-      )
-    settle(future.isCompleted, ctx, () => { future.cancel(); () })
+    // the call's own fiber: its exit is what the call did with an interruption (a compiler
+    // that let one reach recover / transform would end it with a value or a failure)
+    val fiber =
+      Unsafe.unsafe(implicit unsafe => runtime.unsafe.fork(toCall(plan, ctx).toZIO))
+    val ended = Unsafe.unsafe(implicit unsafe => runtime.unsafe.runToFuture(fiber.await))
+    settle(
+      ended.isCompleted,
+      ctx,
+      () =>
+        Unsafe.unsafe(implicit unsafe => runtime.unsafe.run(fiber.interruptFork).getOrThrow())
+    )
     observe(
       ctx,
-      Await.ready(future, limit).value.get match {
+      Await.ready(ended, limit).value.get match {
         case Success(Exit.Success(value)) => ROk(value)
         case Success(Exit.Failure(cause)) => ofCause(cause)
-        case Failure(e: zio.FiberFailure) => ofCause(e.cause.asInstanceOf[Cause[Throwable]])
-        // an interrupted fiber's future fails with its InterruptedException, which Scala's
-        // Future boxes
-        case Failure(e: java.util.concurrent.ExecutionException)
-            if e.getCause.isInstanceOf[InterruptedException] =>
-          RCancelled
-        case Failure(_) => RErr(Unexpected)
+        case Failure(_)                   => RErr(Unexpected)
       }
     )
   }

@@ -124,11 +124,34 @@ class SourceInteropSpec extends AnyWordSpec with Matchers with BeforeAndAfterAll
       count shouldBe 0
     }
 
-    "run preflightCall of a native stream on the Future interpreter - no bridge, cancellable" in {
-      val (call, count) = CallDiagnostics.counted(Source(1 to 3).toAsyncStream.preflightCall)
-      val preflighted = await(call.toFuture)
+    "run preflightCall of a native stream on the Future interpreter - no bridge" in {
+      // the counter is captured when the run starts: the run must start inside the scope
+      val (run, count) =
+        CallDiagnostics.counted(Source(1 to 3).toAsyncStream.preflightCall.toFuture)
+      val preflighted = await(run)
       count.get shouldBe 0
       await(preflighted.runToSeq) shouldBe Seq(1, 2, 3)
+    }
+
+    "abort the native stream when its preflightCall is cancelled before the first element" in {
+      val materialized = Promise[Future[akka.Done]]()
+      val stream = Source
+        .never[Int]
+        .watchTermination() {
+          (
+            _,
+            done
+          ) =>
+            materialized.success(done)
+            NotUsed
+        }
+        .toAsyncStream
+      val run = stream.preflightCall.run()
+      val terminated = await(materialized.future) // the preflight is running
+      run.cancel()
+      a[java.util.concurrent.CancellationException] should be thrownBy await(run.result)
+      // the KillSwitch aborted the run: the source sees its termination
+      Try(await(terminated)).isFailure shouldBe true
     }
 
     "cancel the call when the stream of fromCall is cancelled" in {

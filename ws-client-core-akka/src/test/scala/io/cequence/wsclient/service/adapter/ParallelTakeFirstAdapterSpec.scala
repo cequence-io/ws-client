@@ -85,11 +85,18 @@ class ParallelTakeFirstAdapterSpec extends AnyWordSpec with Matchers with Before
     "race the call twin and cancel the losers" in {
       val native = new ControlledNative
       val slow = new Svc(() => AsyncCall.fromNative(native))
-      val fast = new Svc(() => AsyncCall.successful("fast"))
+      // the fast call ends only once the slow one started: the loser is then running
+      val fast = new Svc(() =>
+        AsyncCall.future(Future {
+          val deadline = System.nanoTime() + 10.seconds.toNanos
+          while (native.started.get == 0 && System.nanoTime() < deadline) Thread.onSpinWait()
+          "fast"
+        }(scala.concurrent.ExecutionContext.global))
+      )
       val service = Adapters.parallelTakeFirst(slow, fast)
       await(service.fooCall().toFuture) shouldBe "fast"
-      // a loser that had not started yet is never started; one that had is cancelled
-      native.cancelled.get shouldBe native.started.get
+      native.started.get shouldBe 1
+      native.cancelled.get shouldBe 1
       fast.calls.get shouldBe 1
     }
 

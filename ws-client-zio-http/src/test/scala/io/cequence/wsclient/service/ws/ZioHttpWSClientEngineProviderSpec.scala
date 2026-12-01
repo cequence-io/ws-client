@@ -905,6 +905,28 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
         Await.result(zio.Runtime.default.unsafe.runToFuture(task), 60.seconds)
       }
 
+    "verify the hostname on a native call after a trusted call to the same TLS server" in {
+      import io.cequence.wsclient.stream.ZioInterop._
+      import io.cequence.wsclient.testkit.TestServers.{tlsProtocol, withTlsServer}
+
+      val cert = selfSignedKeyStore(Seq("dns:localhost"))
+      withTrustingEngine(cert, expectedEngineId) { engine =>
+        val served = new java.util.concurrent.atomic.AtomicInteger()
+        withTlsServer(cert, Seq("TLSv1.3"))("/" -> { exchange =>
+          served.incrementAndGet()
+          tlsProtocol(exchange)
+        }) { port =>
+          def get(host: String) =
+            engine.execGETRichCall(SiteBinding(s"https://$host:$port"), "tls").toZIO
+
+          runTask(get("localhost")).status.code shouldBe 200
+          val failure = runTask(get("127.0.0.1").either).swap.toOption.get
+          failure should not be a[CequenceWSTimeoutException]
+          served.get shouldBe 1
+        }
+      }
+    }
+
     "abort the request when a call compiled for ZIO is interrupted" in {
       import io.cequence.wsclient.stream.ZioInterop._
 
@@ -1103,7 +1125,12 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
               val in = socket.getInputStream
               // the request head ends at the blank line
               var tail = 0
-              while (tail != 0x0d0a0d0a) tail = (tail << 8) | in.read()
+              while (tail != 0x0d0a0d0a) {
+                val b = in.read()
+                if (b < 0)
+                  throw new java.io.EOFException("closed before the request head ended")
+                tail = (tail << 8) | b
+              }
               socket.getOutputStream.write(
                 ("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n" +
                   "Transfer-Encoding: chunked\r\n\r\n").getBytes("UTF-8")

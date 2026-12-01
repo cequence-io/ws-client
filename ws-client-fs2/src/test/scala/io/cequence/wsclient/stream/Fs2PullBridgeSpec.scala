@@ -52,7 +52,7 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
   private final class ScriptedCursor(script: Vector[Step]) extends Cursor[Int] {
     private val lock = new Object
     private var position = 0
-    private var pending: Option[Promise[Option[Int]]] = None
+    private var pending: Option[Slot] = None
     private var cancelled = false
 
     val outstandingNow = new AtomicInteger()
@@ -62,10 +62,23 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
     val opened = new AtomicBoolean(false)
     val nextAfterCancel = new AtomicBoolean(false)
     val secondPending = new AtomicBoolean(false)
+    // a cancel that found a next() pending (the case the interrupt test is about)
+    val cancelledPending = new AtomicBoolean(false)
+
+    // one next(): settled exactly once - by its result or by a cancel - and counted down then
+    private final class Slot(val promise: Promise[Option[Int]]) {
+      private val settled = new AtomicBoolean(false)
+      def settle(result: Try[Option[Int]]): Boolean =
+        settled.compareAndSet(false, true) && {
+          outstandingNow.decrementAndGet()
+          promise.complete(result)
+          true
+        }
+    }
 
     def next(): Future[Option[Int]] = {
       nexts.incrementAndGet()
-      val promise = Promise[Option[Int]]()
+      val slot = new Slot(Promise[Option[Int]]())
       // the step, and the ordinal of an element (every step before a terminal one is an element)
       val (step, element): (Option[Step], Int) = lock.synchronized {
         if (cancelled) nextAfterCancel.set(true)
@@ -80,13 +93,9 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
       }
 
       def complete(result: Try[Option[Int]]): Unit = {
-        val first = lock.synchronized {
-          if (pending.contains(promise)) pending = None
-          val open = !promise.isCompleted
-          if (open) outstandingNow.decrementAndGet()
-          open
-        }
-        if (first) promise.complete(result)
+        lock.synchronized { if (pending.contains(slot)) pending = None }
+        slot.settle(result)
+        ()
       }
 
       def result(s: Step): Try[Option[Int]] = s match {
@@ -101,7 +110,7 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
         case Some(s @ End(false))  => complete(result(s))
         case Some(s @ Fail(false)) => complete(result(s))
         case Some(s: Step) =>
-          lock.synchronized { pending = Some(promise) }
+          lock.synchronized { pending = Some(slot) }
           timers.schedule(
             new Runnable { def run(): Unit = complete(result(s)) },
             1,
@@ -109,7 +118,7 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
           )
           ()
       }
-      promise.future
+      slot.promise.future
     }
 
     def cancel(): Unit = {
@@ -120,11 +129,8 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
         pending = None
         p
       }
-      toEnd.foreach { p =>
-        if (p.trySuccess(None)) {
-          outstandingNow.decrementAndGet()
-          ()
-        }
+      toEnd.foreach { slot =>
+        if (slot.settle(Success(None))) cancelledPending.set(true)
       }
     }
   }
@@ -239,6 +245,7 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
     }
 
     "cancel once when the run is interrupted - also with a next() pending" in {
+      val sawPending = new AtomicBoolean(false)
       scripts(3).foreach { script =>
         Seq(0L, 1L, 2L, 4L).foreach { delayMs =>
           val cursor = new ScriptedCursor(script)
@@ -246,11 +253,13 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
           val (future, cancel) =
             stream(cursor).compile.toVector.attempt.unsafeToFutureCancelable()
           if (delayMs > 0) Thread.sleep(delayMs)
-          val cancelled = cancel()
-          Await.result(cancelled, 10.seconds)
+          Await.result(cancel(), 10.seconds)
           // the run was over before the interrupt, or it was interrupted: either way it ended
-          withClue(s"$label: ") { future.isCompleted || cancelled.isCompleted shouldBe true }
+          withClue(s"$label: ") {
+            Try(Await.ready(future, 10.seconds)).isSuccess shouldBe true
+          }
           awaitCancelled(label, cursor)
+          if (cursor.cancelledPending.get()) sawPending.set(true)
           checkInvariants(label, cursor)
           // what a run that finished sees is still a prefix of the script
           if (future.isCompleted) {
@@ -263,6 +272,8 @@ class Fs2PullBridgeSpec extends AnyWordSpec with Matchers {
           }
         }
       }
+      // the case in the title occurred: some interrupt found a next() pending
+      sawPending.get() shouldBe true
     }
 
     "read results that are already complete ahead - up to a chunk - and never a pending one" in {
