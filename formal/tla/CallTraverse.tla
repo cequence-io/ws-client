@@ -42,7 +42,7 @@ variables
   \* ---- the children
   started = [i \in 1..M |-> FALSE], runEnded = [i \in 1..M |-> FALSE],
   cancelFlag = [i \in 1..M |-> FALSE], failedOwn = [i \in 1..M |-> FALSE],
-  addedAfterFinish = FALSE,
+  addedAfterFinish = FALSE, callbacks = {},
   \* ---- the parent's suspension
   suspSet = FALSE, suspState = "open", resumes = 0, resumeSignal = "none",
   cancelRequested = FALSE, endedAtResume = TRUE;
@@ -54,7 +54,7 @@ C1: if suspState = "open" then
       suspState := "completed";
       resumes := resumes + 1;
       resumeSignal := sig;
-      endedAtResume := \A j \in pending : runEnded[j];     \* nothing it waited for still runs
+      endedAtResume := \A j \in addedAny : runEnded[j];    \* no child it started still runs
     end if;
 C2: return;
 end procedure;
@@ -64,6 +64,7 @@ procedure Launch(idx)
 variables added = FALSE;
 begin
 LA1: if ~finished then
+       addedAfterFinish := addedAfterFinish \/ finished;  \* only a mutant gets here finished
        running := running \cup {idx};
        addedAny := addedAny \cup {idx};
        added := TRUE;
@@ -71,6 +72,8 @@ LA1: if ~finished then
        added := FALSE;
      end if;
 LA2: if added then
+       \* Upper bound on callback effects: a started child can build its call, unless cancelled first.
+       callbacks := callbacks \cup {idx};
        started[idx] := TRUE;
      end if;
 LA3: return;
@@ -82,9 +85,9 @@ variables children = {};
 begin
 X1: if suspState = "open" then
       suspState := "cancelled";
-      children := running;                \* cancelAll(): drainLocked()
-      finished := TRUE;
-      running := {};
+      children := running;                \* cancelAll(): drainLocked() - the children that
+      finished := TRUE;                   \* have not ended, also those a failure cancelled
+                                          \* (they leave `running` when they end)
     else
       return;
     end if;
@@ -92,7 +95,7 @@ X2: cancelFlag := [j \in 1..M |-> IF j \in children THEN TRUE ELSE cancelFlag[j]
 X3: await \A j \in children : runEnded[j];                  \* whenAllEnded(children)
     resumes := resumes + 1;
     resumeSignal := "stop";
-    endedAtResume := TRUE;
+    endedAtResume := \A j \in addedAny : runEnded[j];     \* no child it started still runs
 X4: return;
 end procedure;
 
@@ -150,10 +153,10 @@ H2: if ~finished then                      \* ended(): synchronized { ... }
         end if;
       else
         sig := "err";
-        toCancel := running \ {self};      \* drainLocked(): the others still running
-        wasRunning := running \ {self};    \* (what the failure has to wait for)
+        running := running \ {self};
+        toCancel := running;               \* drainLocked(): the others still running - they
+        wasRunning := running;             \* stay in `running` until they end
         finished := TRUE;
-        running := {};
       end if;
     else
       running := running \ {self};
@@ -191,8 +194,11 @@ end algorithm; *)
 \* at most `Parallelism` children run at once
 AtMostParallel == Cardinality({j \in 1..M : started[j] /\ ~runEnded[j]}) <= Parallelism
 
-\* nothing is added once the traversal finished
-NoLateLaunch == finished => running = {}
+\* nothing is added once the traversal finished (the children a failure or a cancel cancelled
+\* stay in `running` until they end)
+NoLateLaunch == ~addedAfterFinish
+
+CallbackAdmitted == callbacks \subseteq addedAny
 
 \* the parent is resumed at most once
 ResumedOnce == resumes <= 1

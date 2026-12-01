@@ -193,7 +193,8 @@ V1: while TRUE do
 V2:     call OnUpstream(inFlightResult);
 V3:     call PullUpstream();                  \* future.onComplete { onUpstream; pullUpstream }
       or
-        await \A c \in Consumers : finished[c];
+        \* a pull in flight still completes (the future's callback always runs)
+        await (\A c \in Consumers : finished[c]) /\ ~inFlight;
         goto VDone;
       end either;
     end while;
@@ -330,6 +331,10 @@ TerminalFreezesHead == terminal # "none" => head = termHead
 
 \* the first terminal event decides: the completion promise agrees with it
 FirstTerminalWins == completion # "open" => completion = terminal
+
+\* once everything ran, a terminal event completed the completion promise
+CompletionSettles ==
+  ((\A self \in ProcSet : pc[self] = "Done") /\ terminal # "none") => completion # "open"
 
 \* no consumer sees a failure the upstream did not end with
 EndAgrees == \A c \in Consumers : obsEnd[c] = "fail" => terminal = "fail"

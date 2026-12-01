@@ -1,0 +1,17 @@
+--- a/CallTraverse.tla	2026-11-30 16:17:55.647714679 +0100
++++ b/CallTraverse.tla	2026-11-30 16:17:55.660714695 +0100
+@@ -151,10 +151,10 @@
+         end if;
+       else
+         sig := "err";
+-        running := running \ {self};
+-        toCancel := running;               \* drainLocked(): the others still running - they
+-        wasRunning := running;             \* stay in `running` until they end
+-        finished := TRUE;
++        toCancel := running \ {self};      \* (mutant) the 1.3.0 draft: drainLocked() clears
++        wasRunning := running \ {self};    \* `running`, so a parent cancel in the window
++        finished := TRUE;                  \* finds no child to wait for
++        running := {};
+       end if;
+     else
+       running := running \ {self};

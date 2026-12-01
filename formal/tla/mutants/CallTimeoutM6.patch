@@ -1,0 +1,11 @@
+--- a/CallTimeout.tla	2026-11-30 16:31:01.036167139 +0100
++++ b/CallTimeout.tla	2026-11-30 16:31:01.049167168 +0100
+@@ -215,7 +215,7 @@
+ fair process afterCancel = "afterCancel"
+ begin
+ W1: either
+-      await cancelWait /\ childEnded;
++      await cancelWait;                        \* (mutant) Stop without waiting for the child
+       resumes := resumes + 1;
+       resumeSignal := "stop";
+     or

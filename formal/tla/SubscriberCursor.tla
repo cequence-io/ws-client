@@ -158,9 +158,9 @@ O1: if ~done /\ ~cancelled then       \* lock.synchronized { ... }
         pending := 0;
         delivering := handOver;
         delivered := delivered + 1;   \* countDelivery()
-        if delivered + 1 - deliveredAtLast >= Batch then
+        if delivered - deliveredAtLast >= Batch then   \* (PlusCal reads the new `delivered`)
           more := Batch;
-          deliveredAtLast := delivered + 1;
+          deliveredAtLast := delivered;
         end if;
       elsif Len(queue) >= BufferSize then
         overflow := TRUE;
@@ -261,9 +261,9 @@ N1b:  delivering := 0;                \* next(): lock.synchronized { ... }
         pv[k] := Head(queue);
         queue := Tail(queue);
         delivered := delivered + 1;   \* countDelivery()
-        if delivered + 1 - deliveredAtLast >= Batch then
+        if delivered - deliveredAtLast >= Batch then   \* (PlusCal reads the new `delivered`)
           more := Batch;
-          deliveredAtLast := delivered + 1;
+          deliveredAtLast := delivered;
         end if;
       elsif done then
         pr[k] := IF failed THEN "fail" ELSE "none";

@@ -236,6 +236,8 @@ SignalMatches ==
   /\ resumeSignal = "child"   => race = "ChildEnded"
   /\ resumeSignal = "timeout" => race = "TimedOut"
   /\ resumeSignal = "stop"    => cancelRequested
+  \* a cancel goes on only once the child run ended (its hooks included): never before
+  /\ resumeSignal = "stop"    => childEnded
 
 \* the loser is reported at most once, and only a child the timer beat
 LateOnce ==

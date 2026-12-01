@@ -1,11 +1,11 @@
---- a/CallTraverse.tla	2026-11-27 14:17:53.229387106 +0100
-+++ b/CallTraverse.tla	2026-11-27 14:17:53.229387106 +0100
-@@ -150,7 +150,7 @@
-         end if;
+--- a/CallTraverse.tla	2026-11-30 16:17:55.647714679 +0100
++++ b/CallTraverse.tla	2026-11-30 16:18:03.309724063 +0100
+@@ -152,7 +152,7 @@
        else
          sig := "err";
--        toCancel := running \ {self};      \* drainLocked(): the others still running
+         running := running \ {self};
+-        toCancel := running;               \* drainLocked(): the others still running - they
 +        toCancel := {};                    \* (mutant) the others are not cancelled, nor waited for
-         wasRunning := running \ {self};    \* (what the failure has to wait for)
+         wasRunning := running;             \* stay in `running` until they end
          finished := TRUE;
-         running := {};
+       end if;

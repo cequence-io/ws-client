@@ -1,0 +1,12 @@
+--- a/BroadcastHub.tla	2026-11-30 16:31:43.465262356 +0100
++++ b/BroadcastHub.tla	2026-11-30 16:31:43.478262385 +0100
+@@ -106,8 +106,6 @@
+       waiting := [c \in Consumers |-> IF c \in members THEN 0 ELSE waiting[c]];
+     end if;
+ U2: ecq := ecq \cup batch;                    \* consumer.deliver(...): ec.execute
+-U3: if term # "none" /\ completion = "open" then
+-      completion := term;                     \* completionPromise.tryComplete
+-    end if;
++U3: skip;                                    \* (mutant) the completion promise is never completed
+     return;
+ end procedure;
