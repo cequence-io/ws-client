@@ -1,7 +1,7 @@
 package io.cequence.wsclient.verification
 
 import io.cequence.wsclient.concurrent.{AsyncCancellable, AsyncScheduler}
-import io.cequence.wsclient.stream.{AsyncCall, CallRun, NativeCall, Termination}
+import io.cequence.wsclient.stream.{AsyncCall, AsyncStream, CallRun, NativeCall, Termination}
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
@@ -228,6 +228,139 @@ object CallRunModelCheck extends ModelCheckSuite("AsyncCall run") {
     ensure(
       native.cancelled.get == native.started.get,
       s"started ${native.started.get} native runs, cancelled ${native.cancelled.get}"
+    )
+  }
+
+  scenario(
+    "traverse: an element's failure racing a cancel of the parent: the parent waits for all"
+  ) {
+    // the TLA+ spec CallTraverse (SignalMatches) found it: a failure took the running elements
+    // out of the traversal before it waited for them, and a parent cancel in that window went
+    // on at once - its hooks ran while a cancelled element was still running
+    val ec = new ThreadPerTask
+    val native = new ControlledNative
+    val failing = Promise[Int]()
+    val elementEnded = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val parentSawElementEnded =
+      new java.util.concurrent.atomic.AtomicReference[Option[Boolean]](None)
+
+    val run = AsyncCall
+      .traverse(List(0, 1), parallelism = 2) { index =>
+        if (index == 0)
+          AsyncCall.fromNative(native).onTerminate(_ => elementEnded.set(true))
+        else AsyncCall.future(failing.future)
+      }
+      .onTerminate(_ => parentSawElementEnded.set(Some(elementEnded.get)))
+      .run()(ec)
+
+    val failer = thread {
+      failing.tryFailure(new Boom("element 1"))
+      ()
+    }
+    val canceller = thread(run.cancel())
+    failer.join()
+    canceller.join()
+    ec.joinAll()
+
+    ensure(run.result.isCompleted, "the traverse did not end")
+    ensure(
+      native.started.get == 0 || parentSawElementEnded.get.contains(true),
+      s"the parent went on before its started element ended (${parentSawElementEnded.get})"
+    )
+  }
+
+  scenario("firstCompletedOf: the winner's outcome, and every started loser cancelled") {
+    val ec = new ThreadPerTask
+    val native = new ControlledNative
+    val winner = Promise[Int]()
+
+    val run = AsyncCall
+      .firstCompletedOf(Seq(AsyncCall.fromNative(native), AsyncCall.future(winner.future)))
+      .run()(ec)
+
+    val completer = thread {
+      winner.trySuccess(7)
+      ()
+    }
+    completer.join()
+    ec.joinAll()
+
+    ensure(run.result.value.contains(Success(7)), s"the race: ${run.result.value}")
+    ensure(
+      native.cancelled.get == native.started.get,
+      s"started ${native.started.get} native runs, cancelled ${native.cancelled.get}"
+    )
+  }
+
+  scenario("cancel() racing the completion of a stream's fold (runFoldCall): value or stop") {
+    val ec = new ThreadPerTask
+    val upstream = Promise[Int]()
+
+    val run = AsyncStream.future(upstream.future).runFoldCall(10)(_ + _).run()(ec)
+
+    val canceller = thread(run.cancel())
+    val completer = thread {
+      upstream.trySuccess(5)
+      ()
+    }
+    canceller.join()
+    completer.join()
+    ec.joinAll()
+
+    run.result.value match {
+      case Some(Success(15)) => ()
+      case other =>
+        ensure(isCancellation(other), s"neither the fold nor a cancellation: $other")
+    }
+  }
+
+  scenario(
+    "fromCall: cancel() racing the start of its call: a started native run is cancelled"
+  ) {
+    val ec = new ThreadPerTask
+    val native = new ControlledNative
+    val elements = new AtomicInteger()
+
+    val streamRun =
+      AsyncStream
+        .fromCall(AsyncCall.fromNative(native))
+        .run(_ => elements.incrementAndGet())(ec)
+
+    val canceller = thread(streamRun.cancel())
+    canceller.join()
+    ec.joinAll()
+
+    ensure(streamRun.done.value.exists(_.isSuccess), s"the stream: ${streamRun.done.value}")
+    ensure(elements.get == 0, s"${elements.get} elements from a cancelled stream")
+    ensure(
+      native.started.get <= 1 && native.cancelled.get == native.started.get,
+      s"started ${native.started.get} native runs, cancelled ${native.cancelled.get}"
+    )
+  }
+
+  scenario("fromCall: cancel() racing the call's completion: the stream ends, never fails") {
+    val ec = new ThreadPerTask
+    val upstream = Promise[Int]()
+    val elements = new java.util.concurrent.ConcurrentLinkedQueue[Int]()
+
+    val streamRun =
+      AsyncStream.fromCall(AsyncCall.future(upstream.future)).run(elements.add(_))(ec)
+
+    val canceller = thread(streamRun.cancel())
+    val completer = thread {
+      upstream.trySuccess(1)
+      ()
+    }
+    canceller.join()
+    completer.join()
+    ec.joinAll()
+
+    ensure(streamRun.done.value.exists(_.isSuccess), s"the stream: ${streamRun.done.value}")
+    // the run's cancellation never reaches the stream as a failure; an element, if any, is
+    // the call's value
+    ensure(
+      elements.size == 0 || (elements.size == 1 && elements.peek == 1),
+      s"elements $elements from a call of 1"
     )
   }
 }

@@ -4,7 +4,7 @@ Release notes of ws-client, newest first. **Behavior change** marks what existin
 Use one version for all ws-client artifacts on a classpath (see
 [Compatibility and upgrading](docs/compatibility.md)).
 
-## 1.3.0 (unreleased) - native calls
+## 1.3.0 (2026-12-01) - native calls
 
 **New**
 
@@ -23,8 +23,43 @@ Use one version for all ws-client artifacts on a classpath (see
   Its `Future` methods run the same effect.
 - **zio-http for Scala 3** (3.3 LTS - zio-http's own Scala 3 artifacts need 3.3+).
 - `CallDiagnostics.counted` counts a call's bridges (hops between an effect and a `Future`).
+- **Every plain call can stay native on ZIO** (for a service that sits behind wrappers, or reads
+  a stream, or downloads):
+  - `ServiceWrapper.wrapCall` - the call twin of `wrap`, with a `Future`-leaf default (existing
+    wrappers keep working) and native overrides in `roundRobin`, `randomOrder`, `log`,
+    `preAction`, `repackExceptions`, `parallelTakeFirst` and the delegating wrappers - the
+    service is applied per run.
+  - `AsyncCall.firstCompletedOf(calls)` - a race; the losers are cancelled (on ZIO
+    interrupted). `parallelTakeFirst`'s call twin uses it - in both variants, the Akka-free one
+    and the `Materializer`-based `ServiceBaseAdaptersAkka`. A loser that completed in the same
+    instant as the winner is discarded with its value: a call that yields a stream (the
+    downloads) leaves it held, so race the requests that deliver heads, not those.
+  - `AsyncStream.fromCall` / `unwrapCall` / `evalMapCall`, and `runFoldCall` / `runToSeqCall` /
+    `runDrainCall` / `runToBytesCall` - streams and calls together, compiled natively for ZIO; on Akka / Pekko / fs2 `fromCall` runs on the `Future`
+    interpreter - no bridge for a `Future` leaf. ZIO's `futureStream` now counts its `Future` as
+    one bridge (diagnostics only).
+  - `execGETBytesCall`, `execPOSTBytesCall`, `execGETStreamCall`, `execPOSTStreamCall` on
+    `WSClientWithEngineAsyncStreamingBase` (and the protected `execBytesDownloadCall` /
+    `execStreamDownloadCall` on `WSClientWithEngineBase`), built on `AsyncStream.preflightCall`:
+    on zio-http the status check and the body are one effect, and interrupting the call before
+    the body started aborts the request - on the Play and pekko-http engines (a native Akka /
+    Pekko preflight) and on any other stream too (the neutral interpreter). Once the call
+    completed, the stream is its consumer's: a call cancelled at the very instant it completes
+    (a timeout firing as the first chunk arrives) may leave it unrun and held.
+  See [Calls](docs/calls.md).
 
 **Fixes**
+
+- If a third-party `NativeCall` starts a run whose `result` accessor throws, both interpreters
+  cancel that run and deliver the accessor’s exception. The Future interpreter also unwinds
+  the enclosing termination hooks.
+- `AsyncCall.firstCompletedOf` reads lazy contenders when the race runs. An exception while
+  enumerating them is delivered through the call’s failure channel.
+
+- `AsyncCall.traverse` evaluates each item’s callback only after admitting its child run.
+  A synchronously failing item can now prevent later callbacks from starting work.
+- A ZIO timeout with `onLate` now inherits the upstream fiber’s `FiberRef` updates when the
+  upstream wins. Interrupting either overload during setup releases its timer and watcher.
 
 - zio-http: **behavior change** - a throwing request-context function, or an empty JSON
   body-parameter name, now fails the `Future` an `execXRich` method returns instead of throwing
@@ -61,14 +96,57 @@ Use one version for all ws-client artifacts on a classpath (see
 
 **Verification**
 
-- `AsyncCall`: a small-scope spec (every plan of up to 3 operators - 418,965 of them - on both
-  interpreters, against a model written from the scaladoc) and four model-check scenarios of a
-  run (`cancel()`, a timeout's timer and a failing `traverse` element racing completions).
+- `AsyncCall`: a small-scope spec (every plan of up to 3 operators - 698,275 of them - on both
+  interpreters, against a model written from the scaladoc) and nine model-check scenarios of a
+  run (`cancel()`, a timeout's timer and a failing `traverse` element racing completions, a
+  race, a stream fold, `fromCall`'s cursor).
+- Plan trees (`CallTreeSpec`): every `AsyncCall` plan of up to 3 operators in which a
+  continuation, a recovery or a hook holds a plan of its own (895,400 of them), and 200,000
+  random deep ones, on both interpreters, with the run cancelled where it first parks - against
+  a model of the call and of its run loop. It found a real defect before release: on ZIO a run
+  interrupted below a `timeout` ran the hooks above the timeout before the hooks below it (ZIO's
+  own `timeout` interrupts its loser in the background); the timeout now waits for its upstream.
+- The Lean model of the call run loop is extracted from the Scala source the tests run
+  (`sbt leanExtract`), not transliterated: `machine_correct` proves, for every plan, that the
+  frame-stack machine ends with the plan's meaning, and `stack_bounded` that it never holds more
+  frames than the plan's nesting depth (a chain of `flatMap` continuations or a retry chain of
+  any length runs on one frame). Two checks (`leanExtract --check`, `--cases`) keep the
+  extraction honest.
+- A model check of the neutral preflight (a cancel racing the first element holds nothing); the
+  model checks are 36 scenarios now.
 - Lean 4 proofs, for every input, of what four pure parts compute: both delimiter framers (they
   agree, and differ from their documented model only at the two known edges near the frame
   limit), `WireFormat.encodeQueryComponent` and `WireFormat.url` (RFC 3986), the multipart
   parameter encoding, and `JsonStreamFrames.parseFrame` - with a conformance check that runs the
-  code and each model on the same random cases. See [Verification](docs/verification.md).
+  code and each model on the same random cases. All of it is EXTRACTED from the shipped Scala
+  (`sbt leanExtract`), not modelled: the proofs are about a translation of the code the engines
+  run, over a small library prelude checked against the JVM. The two framers' imperative loops
+  are extracted too (fuel-bounded recursion) and proved equal to the models the older proofs
+  are about, so every framer theorem holds for the shipped code; the stages that run them are
+  two small hand-written drivers pinned to their Scala. Extracted a second time with every Java
+  failure a step of `Except` (an `int` that wraps, an array access out of bounds, a rejected
+  `copyOfRange`), the framers are proved free of both for any input of at most
+  `Int.MaxValue - 8` bytes. See [Verification](docs/verification.md).
+- A TLA+ model checks that a ZIO timeout releases both helper fibers. The traversal model now
+  checks that only admitted items may evaluate the user callback. Both checks reject a seeded
+  version of the original bug.
+- Four more TLA+ specs - `SubscriberCursor` (the lock-free loop that serializes `request` and
+  `cancel`), `AsyncBroadcastHub` (the buffer trimmed by the slowest consumer, the first
+  terminal event, `shutdown()`), and the two races of an `AsyncCall` run, a timeout (the child
+  run, the timer and a cancel race for one suspension; the loser's late outcome is reported
+  once) and `traverse` (the first failure cancels the rest and waits for them) - each with
+  seeded bugs it must reject; and a small-scope spec of the fs2 pull bridge (one outstanding
+  `next()`, one cancel, whatever way a run ends).
+- The README states what is proved and how much of the shipped code each verification layer is
+  about (a table per unit, generated by `formal/coverage.py`).
+
+**Docs**
+
+- The README and [Compatibility and upgrading](docs/compatibility.md#the-akka-flavor-is-kept-for-historical-reasons)
+  say why the Akka flavor stays on Akka 2.6 (the last Apache-2.0 line; later Akka releases are
+  published under the Business Source License 1.1, which needs a commercial license for
+  production use)
+  and what to use instead: the Pekko flavor, or the jdk, zio-http or sttp engines.
 
 ## 1.2.2 (2026-11-16) - engine discovery on any thread
 

@@ -139,7 +139,10 @@ private[wsclient] final class CallFiber(
   private def resume(signal: Signal): Unit =
     try
       ec.execute(new Runnable {
-        override def run(): Unit = loop(signal)
+        // the run's bridge counter is the thread's while the loop runs: a thunk, a user
+        // function or a `start()` that builds or compiles a stream (a native preflight's
+        // `preflightCall`) counts its bridges into the scope that started the run
+        override def run(): Unit = BridgeCounter.withCounter(bridges)(loop(signal))
       })
     catch {
       // the run's ec rejects (e.g. shut down): nothing can run user code any more
@@ -204,11 +207,63 @@ private[wsclient] final class CallFiber(
         }
 
     case NativeCallLeaf(native) =>
-      bridges.add(1)
+      native match {
+        case _: FutureBackedCall => // this interpreter's own kind of run
+        case _                   => bridges.add(1)
+      }
       Try(native.start()) match {
         case Failure(e)   => new Err(e)
         case Success(run) =>
           // the native run's cancellation is not waited for (see the class comment)
+          val suspension = suspend(
+            Cancellable,
+            () => {
+              run.cancel()
+              Nil
+            }
+          )
+          try
+            run.result
+              .onComplete(outcome => suspension.complete(signalOf(outcome)))(Trampoline)
+          catch {
+            // A third-party run can throw while exposing its Future. Release it and unwind
+            // the suspended call so the failure and its termination hooks reach the caller.
+            case NonFatal(e) =>
+              ignoreFailure(run.cancel())
+              suspension.complete(new Err(e))
+          }
+          checkCancelled(suspension)
+          null
+      }
+
+    case RunStream(stream, zero, f) =>
+      // a run of the neutral stream interpreter, cancelled with this one (not waited for)
+      Try(zero()).flatMap(z =>
+        Try(
+          NeutralRunner.startFold(stream, z)(f.asInstanceOf[(Any, Any) => Any])(
+            StreamRuntime.context(ec, bridges)
+          )
+        )
+      ) match {
+        case Failure(e) => new Err(e)
+        case Success(run) =>
+          val suspension = suspend(
+            Cancellable,
+            () => {
+              run.cancel()
+              Nil
+            }
+          )
+          run.result.onComplete(outcome => suspension.complete(signalOf(outcome)))(Trampoline)
+          checkCancelled(suspension)
+          null
+      }
+
+    case RunPreflight(stream) =>
+      // the neutral preflight, cancelled with this run: the request is aborted
+      Try(NeutralRunner.startPreflight(stream, StreamRuntime.context(ec, bridges))) match {
+        case Failure(e) => new Err(e)
+        case Success(run) =>
           val suspension = suspend(
             Cancellable,
             () => {
@@ -500,7 +555,11 @@ private[wsclient] final class CallFiber(
       }
     }
 
-    /** Cancels the running children; they are returned to be waited for. */
+    /**
+     * Cancels the children that have not ended; they are returned to be waited for. That
+     * includes the ones a failure already cancelled: a parent cancel that comes while the
+     * failure waits for them must wait for them too (cancelling a run twice is a no-op).
+     */
     def cancelAll(): List[CallFiber] = {
       val children = synchronized(drainLocked())
       children.foreach(_.cancel())
@@ -509,9 +568,8 @@ private[wsclient] final class CallFiber(
 
     // runs on the run's ec: the parent's loop, or a child's completion (in its loop)
     private def launch(index: Int): Unit = {
-      val call =
-        try f(inputs(index))
-        catch { case NonFatal(e) => FailedCall(e) }
+      // Building the call can itself start work. Only an admitted child evaluates the callback.
+      val call = DeferCall(() => f(inputs(index)))
       val child = new CallFiber(call, ec, bridges, lateScopes)
       val added = synchronized(!finished && running.add(child))
       if (added) {
@@ -558,12 +616,13 @@ private[wsclient] final class CallFiber(
       if (next >= 0) launch(next)
     }
 
+    // no further child starts; the children that have not ended (they stay in `running` until
+    // they do - `ended` removes them)
     private def drainLocked(): List[CallFiber] = {
       finished = true
       val children = List.newBuilder[CallFiber]
       val it = running.iterator()
       while (it.hasNext) children += it.next()
-      running.clear()
       children.result()
     }
   }

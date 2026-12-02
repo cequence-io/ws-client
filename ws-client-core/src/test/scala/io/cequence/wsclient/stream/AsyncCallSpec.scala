@@ -15,7 +15,7 @@ import java.util.concurrent.{
 }
 import scala.collection.JavaConverters._
 import scala.concurrent.duration._
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success, Try}
 
 /** The `Future` (neutral) interpreter of AsyncCall. */
@@ -88,6 +88,37 @@ class AsyncCallSpec extends AnyWordSpec with Matchers with StreamTestSupport {
       await(call.toFuture) shouldBe "x"
       await(call.toFuture) shouldBe "x"
       started.get shouldBe 2
+    }
+
+    "defer reading lazy race inputs and deliver enumeration failures through the run" in {
+      val error = new Boom("enumerating contenders")
+      val reads = new AtomicInteger()
+      val contenders = Stream.cons(
+        AsyncCall.successful(1), {
+          reads.incrementAndGet()
+          throw error
+        }
+      )
+      val race = AsyncCall.firstCompletedOf(contenders)
+      reads.get shouldBe 0
+      failure(race) shouldBe error
+      reads.get shouldBe 1
+    }
+
+    "release a native run whose result accessor throws and fail through its hooks" in {
+      val error = new Boom("result")
+      val cancels = new AtomicInteger()
+      val hook = new AtomicReference[Termination]()
+      val native = new NativeCall[Int] {
+        override def backend: String = "test"
+        override def start(): CallRun[Int] = new CallRun[Int] {
+          override def result: Future[Int] = throw error
+          override def cancel(): Unit = { cancels.incrementAndGet(); () }
+        }
+      }
+      failure(AsyncCall.fromNative(native).onTerminate(hook.set)) shouldBe error
+      hook.get shouldBe Termination.Failed(error)
+      cancels.get shouldBe 1
     }
 
     "give fromFuture the run's ExecutionContext" in {
@@ -610,6 +641,29 @@ class AsyncCallSpec extends AnyWordSpec with Matchers with StreamTestSupport {
       await(AsyncCall.traverse(Nil, 4)(AsyncCall.successful[Int]).toFuture) shouldBe Nil
     }
 
+    "skip callbacks for unadmitted items after an inline failure" in {
+      val direct = new ExecutionContext {
+        override def execute(task: Runnable): Unit = task.run()
+        override def reportFailure(cause: Throwable): Unit = throw cause
+      }
+      for {
+        size <- 1 to 5
+        parallelism <- 1 to size
+        failingIndex <- 0 until size
+      } withClue(s"size=$size parallelism=$parallelism failingIndex=$failingIndex: ") {
+        val invoked = new ConcurrentLinkedQueue[Int]()
+        val error = new Boom("item failed")
+        val run = AsyncCall
+          .traverse(0 until size, parallelism) { index =>
+            invoked.add(index)
+            if (index == failingIndex) AsyncCall.failed(error) else AsyncCall.successful(index)
+          }
+          .toFuture(direct)
+        await(run.failed) shouldBe error
+        invoked.asScala.toList.last shouldBe failingIndex
+      }
+    }
+
     "fail fast: no further item starts, the running ones are cancelled" in {
       val natives = Vector.fill(3)(new ControlledNative[Int])
       val started = new AtomicInteger()
@@ -648,6 +702,49 @@ class AsyncCallSpec extends AnyWordSpec with Matchers with StreamTestSupport {
       eventually(native.started.get shouldBe 1)
       failing.failure(new Boom("item 0"))
       await(run) shouldBe true
+    }
+
+    "wait for the items a failure cancelled when the parent is cancelled in that instant" in {
+      // item 1's native cancel - called by item 0's failure - cancels the parent: the parent's
+      // cancel lands after the failure took the running items over and before it waited for
+      // them, and must still wait for item 1 (its hook included)
+      val parent = new AtomicReference[CallRun[Seq[Int]]]()
+      val hookGate = Promise[Unit]()
+      val hookDone = new AtomicBoolean(false)
+      val failing = Promise[Int]()
+      val started = new CountDownLatch(1)
+      val cancelsParent = new NativeCall[Int] {
+        override def start(): CallRun[Int] = {
+          started.countDown()
+          new CallRun[Int] {
+            override def result: Future[Int] = Promise[Int]().future
+            override def cancel(): Unit = parent.get.cancel()
+          }
+        }
+        override def backend: String = "test"
+      }
+      val run = AsyncCall
+        .traverse(List(0, 1), parallelism = 2) { i =>
+          if (i == 0) AsyncCall.future(failing.future)
+          else
+            AsyncCall
+              .fromNative(cancelsParent)
+              .guaranteeCase(_ =>
+                AsyncCall.future(hookGate.future).map(_ => hookDone.set(true))
+              )
+        }
+        .run()
+      parent.set(run)
+      started.await(10, TimeUnit.SECONDS) shouldBe true
+      failing.failure(new Boom("item 0"))
+      // the parent must not end while item 1's hook is still waiting
+      Try(Await.result(run.result, 300.millis)) match {
+        case Failure(_: TimeoutException) => ()
+        case other => fail(s"the parent ended before its cancelled item did: $other")
+      }
+      hookGate.success(())
+      Try(await(run.result)).isFailure shouldBe true
+      hookDone.get shouldBe true
     }
 
     "run a cancelled run's hooks before its result fails - across a timeout and a traverse" in {

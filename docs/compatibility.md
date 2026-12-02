@@ -28,6 +28,39 @@ resolution with an exception instead - recommended for CI.
 The flavor-free modules (`ws-client-core`, `ws-client-jdk`, `ws-client-sttp`,
 `ws-client-zio-http`, `ws-client-fs2`, `ws-client-zio`, `json-repair`) combine with either.
 
+## The Akka flavor is kept for historical reasons
+
+The Akka modules stay on **Akka 2.6** (2.6.20; 2.6.21 where Play WS 2.2.18 brings it), the last
+Akka line under the **Apache License 2.0** - 2.6.21 is its final release, so it gets no more
+fixes (the reason for the accepted Akka advisories in
+[Dependencies and vulnerabilities](dependencies.md)). Later releases were
+published under the **Business Source License 1.1** ([announced September
+2022](https://akka.io/blog/why-we-are-changing-the-license-for-akka); Akka 2.7.0 and Akka HTTP
+10.4.0 were the first): source-available, free for development and other non-production use,
+but **production use needs a commercial license** - the additional use grant
+covers only Play Framework's own use of Akka. Each release turns into Apache 2.0 three years
+after it was published (its *Change Date*, [license FAQ](https://akka.io/bsl-license-faq)), so
+the oldest BSL releases are Apache-licensed by now - but they get no fixes, and every release
+that does is under the BSL. ws-client does not move to them; the Akka flavor exists for users
+who are on it already.
+
+`ws-client-play-akka-stream` also brings Akka HTTP 10.5.3 (10.2.10 was the last one published
+under Apache 2.0). It was published under the BSL, and its license file names the Change Date
+2026-10-16 - after that date the Apache License 2.0 applies to that version. Check the license
+of exactly the versions you resolve.
+
+For a new project, or to leave Akka:
+
+- **The Pekko flavor** - `ws-client-play-pekko-stream` (SSE streaming), `ws-client-play-pekko`
+  or `ws-client-pekko-http`, the three engines discovery prefers. [Apache
+  Pekko](https://pekko.apache.org) is the Apache Software Foundation's Apache-2.0 fork of
+  Akka 2.6 and Akka HTTP 10.2. ws-client's own classes keep their names in both flavors: swap
+  the artifact, and your code's `akka.*` imports become `org.apache.pekko.*` (`Materializer`,
+  `Source`, `ActorSystem`, `ByteString`, ...). Scala 2.13 and 3.3+.
+- **An engine that needs neither** - `ws-client-jdk` (the JDK's `HttpClient`),
+  `ws-client-zio-http` or `ws-client-sttp` (the only options on Scala 2.12, which has no Pekko
+  flavor). Streams come as the backend-neutral `AsyncStream` or a `Flow.Publisher`.
+
 ## One version for all ws-client artifacts
 
 Use one version for all ws-client artifacts on a classpath: the interop and engine modules call

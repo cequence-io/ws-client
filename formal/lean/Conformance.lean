@@ -45,12 +45,13 @@ def toHex (bytes : List UInt8) : String :=
   if bytes.isEmpty then "."
   else String.mk (bytes.flatMap fun b => [hexChar (b.toNat / 16), hexChar (b.toNat % 16)])
 
-def endingName : End → String
+def endingName : WsClientProofs.Framing.ExtractedDrivers.End → String
   | .completed => "completed"
   | .tooLong => "tooLong"
   | .truncated => "truncated"
+  | .outOfFuel => "outOfFuel"
 
-def showResult (r : Result UInt8) : String :=
+def showResult (r : WsClientProofs.Framing.ExtractedDrivers.Result) : String :=
   " ".intercalate (endingName r.ending :: toString r.frames.length :: r.frames.map toHex)
 
 def parseNat (s : String) : Except String Nat :=
@@ -80,14 +81,14 @@ def urlCase : List String → Except String String
     let n ← parseNat nS
     let params ← parseParams rest
     if params.length != n then throw s!"expected {n} params, got {params.length}"
-    return textHex (WsClientProofs.WireFormat.url base params)
+    return textHex (WsClientProofs.WireFormat.Extracted.url base params)
   | _ => throw "url: expected <base> <n> <params>"
 
 def multipartCase : List String → Except String String
   | [textS] => do
     let t ← parseText textS
     let m := fun f => textHex (f t)
-    return s!"{m WsClientProofs.Multipart.escape} {m WsClientProofs.Multipart.quoted} {m WsClientProofs.Multipart.dataPartName}"
+    return s!"{m WsClientProofs.Multipart.Extracted.escape} {m WsClientProofs.Multipart.Extracted.quoted} {m WsClientProofs.Multipart.Extracted.dataPartName}"
   | _ => throw "multipart: expected <text>"
 
 def frameCase : List String → Except String String
@@ -98,10 +99,10 @@ def frameCase : List String → Except String String
       if w == "-" then pure none else some <$> parseText w
     let p ← optional prefixS
     let q ← optional suffixS
-    return match WsClientProofs.SseFrames.parseFrame frame p q item with
-      | .skip => "skip"
-      | .done => "done"
-      | .payload data => s!"payload {textHex data}"
+    return match WsClientProofs.SseFrames.Extracted.parseFrame frame p q item with
+      | .Skip => "skip"
+      | .EndOfStream => "done"
+      | .JsonFrame (.parsed data) => s!"payload {textHex data}"
   | _ => throw "frame: expected <frame> <itemPrefix> <stripPrefix> <stripSuffix>"
 
 def framing : List String → Except String String
@@ -111,12 +112,98 @@ def framing : List String → Except String String
     let n ← parseNat nS
     let chunks ← rest.mapM parseHex
     if chunks.length != n then throw s!"expected {n} chunks, got {chunks.length}"
-    if h : d = [] then throw "empty delimiter"
+    if d = [] then throw "empty delimiter"
     else
-      let byteFraming := ByteFramingModel.run d h max (tS == "1") chunks
-      let engine := EngineFramerModel.run d h max chunks
+      let byteFraming :=
+        WsClientProofs.Framing.ExtractedDrivers.byteRun d (Int.ofNat max) (tS == "1") chunks
+      let engine := WsClientProofs.Framing.ExtractedDrivers.engineRun d (Int.ofNat max) chunks
       return s!"{showResult byteFraming} | {showResult engine}"
   | _ => throw "framing: expected <delimiter> <max> <allowTruncation> <n> <chunks>"
+
+def boolText (b : Bool) : String := if b then "true" else "false"
+
+def parseInt (s : String) : Except String Int :=
+  match s.toInt? with
+  | some n => pure n
+  | none => throw s!"bad integer '{s}'"
+
+/-- A checked Java step: the value as the JVM prints it, or the failure's name. -/
+def throwName : WsClientProofs.Java.Throw → String
+  | .indexOutOfBounds => "indexOutOfBounds"
+  | .illegalArgument => "illegalArgument"
+  | .negativeSize => "negativeSize"
+
+def showBytes (r : Except WsClientProofs.Java.Throw (List UInt8)) : String :=
+  match r with
+  | .ok a => toHex a
+  | .error e => throwName e
+
+/-- The JVM's exact `addExact` / `subtractExact` / `multiplyExact`: the checked extraction
+(`i32` / `i64`) is `int32?` / `int64?` of the unbounded result. -/
+def arith (op : String) (x y : Int) : Except String Int :=
+  match op with
+  | "add" => pure (x + y)
+  | "sub" => pure (x - y)
+  | "mul" => pure (x * y)
+  | _ => throw s!"unknown operation '{op}'"
+
+def showChecked (r : Option Int) : String :=
+  match r with
+  | some v => toString v
+  | none => "overflow"
+
+def libCase : List String → Except String String
+  | ["trim", a] => do return textHex (WsClientProofs.Scala.trim (← parseText a))
+  | ["startsWith", a, b] => do
+    return boolText (WsClientProofs.Scala.startsWith (← parseText a) (← parseText b))
+  | ["stripPrefix", a, b] => do
+    return textHex (WsClientProofs.Scala.stripPrefix (← parseText a) (← parseText b))
+  | ["stripSuffix", a, b] => do
+    return textHex (WsClientProofs.Scala.stripSuffix (← parseText a) (← parseText b))
+  | ["containsText", a, b] => do
+    return boolText (WsClientProofs.Scala.containsText (← parseText a) (← parseText b))
+  | ["indexOfText", a, b] => do
+    return toString (WsClientProofs.Scala.indexOfText (← parseText a) (← parseText b))
+  | ["indexOfChar", a, c] => do
+    match (← parseText c) with
+    | [ch] => return toString (WsClientProofs.Scala.indexOfChar (← parseText a) ch)
+    | _ => throw "indexOfChar: expected one character"
+  | ["substring", a, k] => do
+    return textHex (WsClientProofs.Scala.substring (← parseText a) (Int.ofNat (← parseNat k)))
+  | ["replace", a, t, r] => do
+    return textHex (WsClientProofs.Java.replace (← parseText t) (← parseText r) (← parseText a))
+  | ["splitLines", a] => do
+    return " ".intercalate
+      ((WsClientProofs.Scala.Pattern.split .lineBreak (← parseText a)).map textHex)
+  | ["urlEncode", a] => do
+    return textHex (WsClientProofs.WireFormat.urlEncoderEncode (← parseText a))
+  | ["readChecked", a, i] => do
+    let a ← parseHex a
+    match WsClientProofs.Java.readChecked a (← parseInt i) with
+    | .ok b => return toString b.toNat
+    | .error e => return throwName e
+  | ["copyOfRangeChecked", a, f, t] => do
+    return showBytes (WsClientProofs.Java.copyOfRangeChecked (← parseHex a) (← parseInt f)
+      (← parseInt t))
+  | ["copyOfChecked", a, n] => do
+    return showBytes (WsClientProofs.Java.copyOfChecked (← parseHex a) (← parseInt n))
+  | ["newArrayChecked", n] => do
+    return showBytes (WsClientProofs.Java.newArrayChecked (α := UInt8) (← parseInt n))
+  | ["arraycopyChecked", src, sp, dst, dp, len] => do
+    return showBytes (WsClientProofs.Java.arraycopyChecked (← parseHex src) (← parseInt sp)
+      (← parseHex dst) (← parseInt dp) (← parseInt len))
+  | ["concatChecked", a, b] => do
+    return showBytes (WsClientProofs.Java.concatChecked (← parseHex a) (← parseHex b))
+  | ["int32", op, x, y] => do
+    return showChecked (WsClientProofs.Scala.int32? (← arith op (← parseInt x) (← parseInt y)))
+  | ["int64", op, x, y] => do
+    return showChecked (WsClientProofs.Scala.int64? (← arith op (← parseInt x) (← parseInt y)))
+  | "mkString" :: sep :: n :: parts => do
+    let parts ← parts.mapM parseText
+    if parts.length != (← parseNat n) then throw "mkString: wrong part count"
+    return textHex (WsClientProofs.Scala.mkString (← parseText sep) parts)
+  | op :: _ => throw s!"lib: unknown function '{op}' or wrong arguments"
+  | [] => throw "lib: expected a function"
 
 def runCase (line : String) : String :=
   let words := (line.splitOn " ").filter (· ≠ "")
@@ -125,6 +212,7 @@ def runCase (line : String) : String :=
     | "url" :: args => urlCase args
     | "multipart" :: args => multipartCase args
     | "frame" :: args => frameCase args
+    | "lib" :: args => libCase args
     | w :: _ => throw s!"unknown target '{w}'"
     | [] => throw "empty line"
   match result with

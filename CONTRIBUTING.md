@@ -1,6 +1,4 @@
-# CLAUDE.md
-
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+# Contributor guide
 
 ## Project Overview
 
@@ -371,7 +369,13 @@ Client-level settings (timeouts, proxy) live in `TransportSettings` instead. Use
 The build manages different dependency versions for Scala 2.12, 2.13, and 3.2:
 - Play JSON: 2.8.2 (Scala 2.12/2.13), 2.10.0-RC6 (Scala 3.2)
 - Akka Stream: 2.6.20, on Scala 2.13 2.6.21 (what play-ws 2.2.18 brings; not 2.6.1 on Scala 2.12: its akka-protobuf-v3 POM pulls protobuf-java
-  3.10.0); Akka HTTP 10.5.3 (ws-client-play-akka-stream only; BUSL-1.1 licensed)
+  3.10.0); Akka HTTP 10.5.3 (ws-client-play-akka-stream only; published under BUSL-1.1, but its
+  license file's Change Date, 2026-10-16, has passed - Apache 2.0 applies to that version now).
+  The Akka flavor is kept for historical reasons: it stays on Akka 2.6 (the last Apache-2.0
+  line, 2.6.21 final) and never moves to Akka 2.7+ / Akka HTTP 10.4+ (published under BUSL-1.1,
+  a commercial license for production use; each release turns Apache 2.0 three years after it
+  was published, but every maintained release is BUSL); users are pointed to the Pekko flavor or the jdk / zio-http /
+  sttp engines (`docs/compatibility.md`, "The Akka flavor is kept for historical reasons")
 - Play WS (Akka): 2.1.11 (Scala 2.12), 2.2.18 (Scala 2.13, since 1.2.0), 2.2.0-M2 (Scala
   3.2) - all three on the shaded AsyncHttpClient / Netty jar of 2.2.18 since 1.3.0 (Java 11+)
 - Scala 2.13.18 (play-ws 2.2.18 depends on that scala-library; SIP-51). `semanticdbVersion` is
@@ -437,10 +441,15 @@ Four layers beyond the example-based and random specs:
   failures injected at every user function, on the neutral interpreter and the Akka, fs2 and ZIO
   compilers; neutral / fs2 / ZIO must match the model exactly, Akka may only differ by
   `FailedFast`) and `CallSmallScopeSpec` (ws-client-verification, since 1.3.0: every
-  `AsyncCall` plan up to a depth over 15 leaves and 30 operators - a throw injected at every
+  `AsyncCall` plan up to a depth over 25 leaves and 30 operators - a throw injected at every
   kind of user function - on the `Future` interpreter and the ZIO compiler; the model is the
   outcome plus what the hooks saw, no sanctioned difference; `-Dwsclient.verify.calls.depth`,
-  default 3 - 418,965 plans per interpreter, 20 s). Scopes: `-Dwsclient.verify.framing.maxLength` (default 5; audited at 6) and
+  default 3 - 698,275 plans per interpreter, 30 s) and `Fs2PullBridgeSpec` (ws-client-fs2, an
+  ordinary test, since 1.3.0: every scripted cursor of up to 4 steps - immediate or late
+  elements, end, failure - under every way a run can end: complete, `take(k)`, an interrupt;
+  the bridge keeps at most ONE `next()` outstanding, cancels the cursor exactly once - none if
+  the run never opened it - pulls nothing after the cancel and delivers the script's elements in
+  order; shown to fail on a planted second pending `next()` and on a missing cancel). Scopes: `-Dwsclient.verify.framing.maxLength` (default 5; audited at 6) and
   `-Dwsclient.verify.operators.depth` (default 2; audited at 3, about 2 minutes). build.sbt's
   `verifyKnobs` forwards every `-Dwsclient.verify.*` into the forked JVMs.
 - **Lincheck model checks** - `sbt modelCheck` (a forked main in ws-client-verification, NOT part
@@ -460,55 +469,143 @@ Four layers beyond the example-based and random specs:
   prints are noise.
 - **TLA+ specs** - `formal/tla` (PlusCal; `check.sh` runs TLC over every spec, config and
   mutant and compares each outcome with the expected one; the tools jar is fetched, not
-  committed): the designs of `ZioCursor`, the `CursorPublisher` drain loop and two chained
-  `TransformPublisher`s, each label one atomic step of the implementation. A change to one of
-  those classes' synchronization changes its spec first; a new invariant gets a mutant that
-  violates it. See `formal/tla/README.md`.
+  committed): the designs of `ZioCursor`, the `CursorPublisher` drain loop, two chained
+  `TransformPublisher`s and the preflight's hand-over (`PreflightHandover`: its config
+  `PreflightHandoverWindow` EXPECTS a violation - the documented window of a stream handed
+  over as its caller cancelled), and (since 1.3.0) `SubscriberCursor` (the work-in-progress loop
+  that serializes `request` / `cancel`, the `delivering` window), `BroadcastHub` (the ring buffer
+  trimmed by the slowest consumer, registration, the first terminal event, `shutdown()`,
+  `cancel()`, the refill pull) and the two races of an `AsyncCall` run - `CallTimeout` (the
+  child run, the timer and a cancel of the parent race for ONE suspension; the loser's late
+  outcome is reported once) and `CallTraverse` (at most `Parallelism` children, the first failure
+  cancels and waits for the rest, a cancel of the parent) - each label one atomic step of the
+  implementation. A change to one of those classes' synchronization changes its spec first; a new
+  invariant gets a mutant that violates it. A check marked `slow` in the table of `check.sh` (a
+  minute or more) runs only with `--slow` or by name. Two modelling rules the hub taught: a
+  process switched off by its constant is an EMPTY process set (`\in IF WithCancel THEN {..}
+  ELSE {}`) - a process idling at its end multiplied the states ninefold - and local bookkeeping
+  (a loop test, a choice) shares the step of the next shared access (1.7 million states became
+  104,000); TLC's SYMMETRY is unsound once a process singles out one consumer (the cancelling
+  config of two consumers has none). A counterexample is first read as a fact about the model: the
+  hub's first cancel deadlock was the spec cancelling a consumer before it was registered.
+  See `formal/tla/README.md`.
+- **Extracted Lean model of the call run loop** (since 1.3.0) - `CallModel.scala`
+  (ws-client-verification, a small Scala subset: plans as first-order data, `denote`, the
+  frame-stack machine `step`) is used twice: `CallTreeSpec` (plan TREES - an operator's function
+  returns plans of its own - and a cancellation at the first `Gate`, on the `Future` interpreter
+  and the ZIO compiler, against `denote` and the machine; exhaustive to depth 2 by default,
+  `-Dwsclient.verify.calltrees.depth=3` = 895,400 plans, `.random` / `.seed` for the deep
+  sample - 200,000 on the audit run) and `sbt leanExtract` (scalameta parses the file and
+  translates it construct by construct into `formal/lean/WsClientProofs/Calls/Model.lean`;
+  nothing outside the subset is accepted). `Calls/Proofs.lean`: `machine_correct`, for EVERY
+  plan; `Calls/StackProofs.lean`: `stack_bounded` - at most `depth p` frames (the operators
+  nested on the way to the leaf; continuations add nothing, so `flatMap` / `recoverWith` loops
+  run on one frame: `chainRight_constant_stack`, `retryChain_constant_stack`). Guards: `sbt "leanExtract --check"` (the generated file is current) and `sbt
+  "leanExtract --cases 3000"` (translation validation: the generated Lean evaluated against
+  the Scala model). A change to `CallModel.scala` = `sbt leanExtract` + `lake build` in the
+  same commit; the spec `hooksOk` precondition (no Gate in a hook) is for the tests only, the
+  theorem needs none. Both guards were first shown to fail on a planted bug. The plan trees
+  found the ZIO `timeout` ordering defect (see the AsyncCall bullet below)
 - **Lean proofs** (since 1.3.0) - `formal/lean` (Lean 4.24.0, no dependencies; `check.sh` builds
   every proof and fails on `sorry` or a non-standard axiom - `Axioms.lean` lists the headline
-  theorems): line-by-line MODELS of four pure parts - both delimiter framers,
-  `WireFormat.encodeQueryComponent` / `url` (`URLEncoder` modelled from its javadoc),
-  `MultipartParams`, `JsonStreamFrames.parseFrame` up to the `Json.parse` - proved against specs
-  written from the scaladoc / RFC alone, for EVERY input. `sbt leanConformance` (a forked main
-  in ws-client-verification, NOT part of `test`; `-Dwsclient.verify.lean.cases` / `.seed` /
-  `.only` / `.exe`) ties each model to the code: 20,000 random cases per piece through both,
-  outputs identical. A change to a modelled method changes its model in the same commit (the
-  conformance check fails otherwise); `Int` arithmetic becomes natural arithmetic where it is
-  non-negative, each place where it can be negative says how it is translated; Java library
-  calls go through `Java.lean` / `JavaString.lean`. See `formal/lean/README.md`.
+  theorems): four pure parts - both delimiter framers, `WireFormat.encodeQueryComponent` /
+  `url`, `MultipartParams`, `JsonStreamFrames.parseFrame` up to the `Json.parse` - proved
+  against specs written from the scaladoc / RFC alone, for EVERY input, and ALL of them about
+  the shipped Scala: `sbt leanExtract` (`ProductionExtract` for the pure objects,
+  `ClassExtract` for the two imperative framer classes; scalameta) translates the named members
+  into `WireFormat/Extracted.lean`, `Multipart/Extracted.lean`, `SseFrames/Extracted.lean`,
+  `Framing/ByteFramingExtracted.lean`, `Framing/EngineFramerExtracted.lean` (the Scala quoted
+  above each definition; a construct outside the subset fails the extraction). Trusted: the
+  library prelude (`Scala.lean`, `Java.lean`, `JavaString.lean`, `WireFormat/JdkUrlEncoder.lean`
+  - written from the library's docs, run against the JVM by the `lib` conformance target), the
+  translators (a mistranslation breaks a proof or the end-to-end conformance), and the decisions
+  named in the generated files: `Json.parse` is the free constructor `JsValue.parsed`, a `try`
+  whose handlers all rethrow is its body, an `Any` is its `toString` text, `Int` / `Long` are
+  Lean's unbounded `Int`, a `Bytes` / `ByteBuffer` is its content, an array read out of bounds
+  is `none`, a thrown exception is its class (messages are not modelled). A new Java / Scala
+  library call in extracted code needs a prelude function, an entry in `ProductionExtract.method`
+  / `.static`, and a `lib` case. The framers' loops: each method takes `fuel` (a `while` is a
+  recursive def over a step counter, `Failure.outOfFuel` when it runs out - the extraction decides
+  nothing about termination); `Framing/ByteFramingRefinement.lean` / `EngineFramerRefinement.lean`
+  prove the extracted code equal to the hand-written `*Model.lean` the older proofs
+  (`ByteFramingProof`, `EngineFramerProof`, `Theorems`) are about, function by function, and
+  `Framing/ExtractedTheorems.lean` restates the headline theorems about the extracted code
+  (plus `*_never_outOfFuel`: the stage's `fuelFor` is enough). CHECKED mode (since 1.3.0): each
+  framer is extracted a second time with every Java failure a step of `Except` - every `Int` /
+  `Long` operation (`i32` / `i64`: `intOverflow` where Java wraps), array read, `copyOf` /
+  `copyOfRange`, `arraycopy`, `new Array` and array `++` (`ByteFramingChecked`,
+  `EngineFramerChecked`; operands are hoisted before their use, a `&&` / `||` keeps its
+  short-circuit) - and `ByteFramingSafety` / `EngineFramerSafety` prove it EQUAL to the unchecked
+  code under the invariant `Ranges` (offsets ordered and non-negative, lengths at most
+  `Int.MaxValue - 8`) and the input bound: `byteRunC_eq` / `engineRunC_eq` - no overflow and no
+  array exception for any input of at most `Int.MaxValue - 8` bytes, so every unchecked theorem
+  holds for the Java code. The prelude's checked operations (`Java.readChecked`,
+  `copyOfRangeChecked`, ... `Scala.int32?`) run against the JVM in the `lib` conformance target;
+  its first run found the JDK's check order (`copyOfRange` reports `from > to` before a bad
+  `from`). What stays hand-written is what RUNS the framers: `Framing/ExtractedDrivers.lean` (`ByteFraming.delimiter`'s stage, the
+  engines' `TransformPublisher`), PINNED to its Scala (`formal/lean/pins.txt`, a hash of each
+  member's tokens; `leanExtract --check` fails on a change - re-read the driver, then
+  `leanExtract --pin`). `sbt leanConformance` (a forked main in ws-client-verification, NOT part
+  of `test`; `-Dwsclient.verify.lean.cases` / `.seed` / `.only` / `.exe`) runs the shipped code
+  and the extracted Lean on the same random cases: 20,000 per target by default (framing, url,
+  multipart, frame, lib), outputs identical. The framing target runs the shipped STAGES, not
+  just their framers: `ByteFraming.delimiter` on the neutral interpreter, Akka, fs2 and ZIO
+  (neutral is the reference, fs2 / ZIO must be identical, Akka identical or - on a failure - a
+  prefix with the same ending: its stages fail fast) and the engines' framer inside a real
+  `TransformPublisher` with a collecting `Flow.Subscriber` - so the two hand-written drivers are
+  checked against the shipped stage code too. A change to an extracted method = `sbt leanExtract`
+  + `lake build` in the same commit (a framer change that alters behavior fails the refinement
+  proofs: update the model and proofs); to a pinned driver member = driver + `--pin`. See
+  `formal/lean/README.md`.
 
 CI runs the last three in a job of their own (`verification`; first run on GitHub 2026-11-11:
 13 minutes on the hosted runner, tools-jar download included). The `test` job takes about 20
 minutes there; tests whose run time depends on the shared `ExecutionContext.global` need
 generous timeouts (the fs2 100,000-element concat run: 1 s locally, over 15 s on the runner).
 
-#### State of the formalization (2026-11-17) - continue from here
+#### State of the formalization (2026-11-27) - continue from here
+
+The README's "Verification" section holds the proved statements and a generated table of how
+many shipped lines each layer is about (`formal/coverage.py`, standard library only: units are
+files or members found by regex - a unit that moves makes it fail, update its row; `--write`
+regenerates the block between the `verification-stats` markers, never edit it by hand; a plain
+run checks it and is NOT in CI - every edit of a listed unit changes a line count, so
+regenerate before a release or after a change to the verified units). The numbers live in the
+README block only - never copy them into another file (they drift). A unit is found by its
+first line: a unit that grows, or a member added to a class row (the framers), is counted
+without notice - re-read the rows when the verified code changes.
 
 Last full run (20 cores, JDK 17), everything passes: small-scope specs at the default scopes
-(framing about 130,000 cases, 5 s; operators 25,616 pipelines per backend, 20 s) and at the
-audit scopes (framing length 6: about 590,000 cases; operators depth 3: 268,976 pipelines per
-backend, 2 minutes - manual, not in CI); calls 418,965 plans per interpreter (20 s);
-Lincheck 29 scenarios x 1000 interleavings (the 25 of 1.2.x: 398 s; the 4 of a call's run: 35
-s);
-TLC 8 configurations + 9 mutants, about 5 minutes (state counts in `formal/tla/README.md`);
-Lean (2026-11-17): 23 headline theorems, standard axioms only, build from scratch 30 s; the
-conformance check 4 x 20,000 cases, about 45 s.
+(framing about 130,000 cases, 5 s; operators 38,740 pipelines per backend, 20 s) and at the
+audit scopes (framing length 6: about 590,000 cases; operators depth 3: 364,164 pipelines per
+backend, 2 minutes - manual, not in CI); calls 698,275 plans per interpreter (30 s);
+Lincheck 36 scenarios x 1000 interleavings (the 25 of 1.2.x: 398 s; the 9 of a call's run: 87
+s; the 2 of the neutral preflight: 7 s);
+TLC 36 configurations + 41 mutants, about 10 minutes, 18 with `--slow` (state counts in
+`formal/tla/README.md`); the fs2 pull bridge small-scope spec 3 s;
+Lean (2026-11-27): 54 headline theorems, standard axioms only, build from scratch 30 s; the
+conformance check 5 targets x 500,000 cases (framing 313 s - four backends and the engines' stage -, url 17 s, frame 10 s, multipart 6 s,
+lib 3 s), the default 5 x 20,000 about 50 s; `leanExtract --check` covers the call model, the
+five extracted pieces and the two pins; the call plan trees: 895,400 plans of depth 3 +
+200,000 random deep ones per interpreter and for the machine, 76 s.
 
 Coverage per subject (`-` = nothing):
 
 | Subject | Small-scope | Lincheck (scenarios) | TLA+ | Lean (proof + conformance) |
 |---|---|---|---|---|
-| `ByteFraming.delimiter`, `DelimiterFramer` | `FramingSmallScopeSpec` (2 pinned edges) | - | - | both = `chunkSpec`; the 2 edges are the only differences from the model |
-| operators on neutral / Akka / fs2 / ZIO | `OperatorSmallScopeSpec` (16 sources, 40 operators) | - | - | - |
+| `ByteFraming.delimiter`, `DelimiterFramer` | `FramingSmallScopeSpec` (2 pinned edges) | - | - | both = `chunkSpec`; the 2 edges are the only differences from the model; EXTRACTED from the shipped Scala and proved equal to the model, loops never out of fuel; extracted again with every Java failure a step of `Except`: no `int` overflow, no array exception (`byteRunC_eq`, `engineRunC_eq`) |
+| operators on neutral / Akka / fs2 / ZIO | `OperatorSmallScopeSpec` (20 sources, 44 operators) | - | - | - |
 | `TransformPublisher` (two chained) | - | 5 | `TransformChain`: 4 configs + `Legacy`, 3 mutants | - |
 | `CursorPublisher` | - | 4 x sync / async cursor, + 1 with `SubscriberCursor` | `CursorDrain`: 2 configs, 4 mutants | - |
-| `SubscriberCursor` | - | 2 x sync / async cursor, + the one above | - | - |
-| `AsyncBroadcastHub` | - | 5 | - | - |
+| `SubscriberCursor` | - | 2 x sync / async cursor, + the one above | `SubscriberCursor`: 6 configs, 7 mutants | - |
+| `AsyncBroadcastHub` | - | 5 | `BroadcastHub`: 11 configs (3 slow), 8 mutants | - |
 | `ZioCursor` | - | 2 (loop bound 100,000) | `ZioCursor`: 1 config, 2 mutants | - |
-| `AsyncCall` (`CallFiber`, `ZioCallCompiler`) | `CallSmallScopeSpec` (15 leaves, 30 operators, 2 interpreters) | 4 (cancel / timer / traverse failure vs completion) | - | - |
-| `WireFormat.encodeQueryComponent` / `url` | - | - | - | = RFC 3986 for every text; a strict reader takes back the params (base without `#`) |
-| `MultipartParams` | - | - | - | = WHATWG encoding; a value never leaves its parameter; backslash vs RFC 9110 shown |
-| `JsonStreamFrames.parseFrame` | - | - | - | = the line rules (fast path, joined-content search) for field prefixes without CR / LF / leading `:` |
+| the fs2 pull bridge (`Fs2Compiler.cursorStream`) | `Fs2PullBridgeSpec` (every scripted cursor of up to 4 steps x full / `take(k)` / interrupt; planted bugs fail it) | - | - | - |
+| `AsyncCall` (`CallFiber`, `ZioCallCompiler`) | `CallSmallScopeSpec` (25 leaves, 30 operators, 2 interpreters); `CallTreeSpec` (plan trees + a cancel at the first gate, 2 interpreters + the machine) | 9 (cancel / timer / traverse failure vs completion and vs a parent cancel; a race; a stream fold; `fromCall`'s cursor) | `CallTimeout` (the timeout race, 3 configs, 6 mutants), `CallTraverse` (4 configs, 7 mutants), `ZioTimeoutWait` (2 configs, 2 mutants) | `machine_correct`: the run loop's frame-stack machine ends with `denote`, for every plan, and `stack_bounded`: never more frames than the plan's nesting depth - the model EXTRACTED from the Scala the tests run |
+| the neutral preflight (`NeutralRunner.startPreflight`) | - | 2 (a cancel racing the first element / the start: nothing held) | `PreflightHandover`: 2 configs (1 expected violation: the documented window), 2 mutants | - |
+| `WireFormat.encodeQueryComponent` / `url` | - | - | - | = RFC 3986 for every text; a strict reader takes back the params (base without `#`); EXTRACTED from the shipped Scala |
+| `MultipartParams` | - | - | - | = WHATWG encoding; a value never leaves its parameter; backslash vs RFC 9110 shown; EXTRACTED from the shipped Scala |
+| `JsonStreamFrames.parseFrame` | - | - | - | = the line rules (fast path, joined-content search) for field prefixes without CR / LF / leading `:`; EXTRACTED from the shipped Scala |
 
 What a pass does NOT say (the known gaps, most valuable first):
 
@@ -517,34 +614,66 @@ What a pass does NOT say (the known gaps, most valuable first):
    scope has no `via(pipe)` / `zipVia`, `concurrently`, `preflight`, `guaranteeCase`, hub or
    publisher leaf. Next: a second observation - (elements, end, hook calls) under a cancel
    after k elements - on the same scope.
-2. No design-level spec of `SubscriberCursor` (the lock-free work-in-progress loop + the
-   `delivering` window) and of `AsyncBroadcastHub` (first terminal event wins; registration vs
-   shutdown): Lincheck samples their interleavings, nothing checks liveness. Next: `Hub.tla`,
-   `SubscriberCursor.tla` with mutants, same conventions as the three specs.
+2. The hub and the cursor specs are small: `BroadcastHub` has at most 2 consumers and 4
+   elements (a two-slot buffer only in `BroadcastHubBuffer`, slow), `SubscriberCursor` 3 - 6
+   elements; the configurations that add an outside `shutdown()` / `cancel()` to TWO consumers
+   are `slow` (2.9 and 2.2 million states - no SYMMETRY since 2026-11-30: it is unsafe with the
+   liveness property) and have one `next()` per consumer, a single consumer has two. Their
+   liveness is `AllDone` + deadlock freedom, with weak fairness of every process. Steps merged
+   or left out, from the 2026-11-30 review (each a place a race could hide): `SubscriberCursor`
+   D3 reads `cancelPending` and takes `pendingRequests` in one step, and a throwing `request`,
+   a rejecting `ec` and `failBeforeSubscription` are not modelled; the hub's PU2 folds
+   `Cursors.pull` into the locked step and Q5 runs the refill inline; `CallTimeout` D1 merges
+   the child's cancel check with `LateScope.enter` and models one Future and one scope;
+   `CallTraverse` does not model `f` running for a launch that is then refused. Review
+   history: the first `CallTraverse` assumed "the children ended" on the cancel path instead
+   of checking it, which hid a real defect (fixed, `CallTraverseM6`); `check.sh` reported a
+   mutant whose patch no longer applied as passing (fixed: it fails, and an `invariant:<Name>`
+   outcome names the invariant).
 3. Nothing ties a TLA+ label to the code but review, and Lincheck checks no liveness. Each
    spec'd class has model-check scenarios for the same races - keep that pairing for every new
    spec (a spec without a model check of the real class, or the reverse, is half a result).
-4. The Lean proofs are about MODELS: what ties a model to its code is the transliteration
-   (review) and the conformance check, which samples. `JsonStreamFrames.parseFrame`'s JSON
-   parse and its error mapping are not modelled; Java strings with unpaired surrogates are
-   outside the text models. A multipart name with a backslash goes out as it is (as browsers
+4. The Lean proofs are about the shipped code through the extractors and a library prelude: what
+   stays on trust is the prelude (checked against the JVM by sampling), the translators (their
+   output is checked end to end by sampling, and a mistranslation that changes a modelled
+   property fails a proof), the decisions named in the generated files, and the hand-written
+   stage drivers of the framers (`ExtractedDrivers.lean`, pinned: a change fails the pin check,
+   the link is sampled by the conformance check). The pins are `ByteFraming.delimiter` and
+   `TransformPublisher` only: how each backend runs a `stateful` node and the engines'
+   transformer plumbing are unpinned (conformance sampling only). `parseFrame`'s JSON parse and its error
+   mapping are not modelled; Java strings with unpaired surrogates are outside the text
+   models. The framers' `Int` arithmetic and array accesses are proved safe (the checked
+   extraction) for inputs of at most `Int.MaxValue - 8` bytes IN TOTAL - and every framer
+   theorem takes that bound: a long-lived stream past 2 GiB is outside the proofs, although
+   both framers compact their buffer (proving the bound on the buffered bytes instead is
+   open). `Bytes` is modelled as its content (offset 0): `arraycopy`'s source bounds for a
+   sliced chunk are not checked. The pure pieces work on texts
+   and need no arithmetic bound; `concatChecked`'s overflow branch (two arrays beyond
+   `Int.MaxValue` together) is untestable - the allocation fails first. A multipart name with a backslash goes out as it is (as browsers
    send it), which an RFC 9110 quoted-string reader takes as an escape (proved witnesses in
    `Multipart/Proofs.lean`) - a behavior decision, left open.
-5. `AsyncCall`: the small-scope spec observes outcome + hook calls only - no cancellation
-   from outside, no timing; its model-check scenarios are 4 races of one run (the timer one
-   found the lost late outcome before release). No TLA+ spec of the suspension hand-over /
-   timeout race (`Racing` / `ChildEnded` / `TimedOut` / `Detached`), no Lean model of the run
-   loop (a frame-stack machine against the denotation - a candidate).
-6. Not modelled or model-checked: the fs2 pull bridge (`Fs2Compiler.cursorStream`), the
-   blocking cursor (reads on the pool vs cancel vs `close()` exactly once), the Akka / Pekko
-   stages (`NestedStreamsLogic`, `CursorSourceStage` - actor-confined, but their async
+5. `AsyncCall`: the linear small-scope spec observes outcome + hook calls only; `CallTreeSpec`
+   adds trees and ONE cancellation (the run parked at its first gate) - no cancel racing a
+   step, no timing, no `traverse` / race / stream in the trees. Its model-check scenarios are 8
+   races of one run and its streams (the timer one found the lost late outcome before
+   release); `CallTimeout` and `CallTraverse` (TLA+) specify the suspension hand-over
+   (`Racing` / `ChildEnded` / `TimedOut`, the `LateScope`, a cancel before the suspension
+   exists), the loser's late outcome and the traversal, with mutants. There is no Lean model of
+   the concurrent parts (the sequential fragment and one cancel are proved), and the specs do
+   not model the cancellation of a child that is itself a stream or a nested timeout. A
+   preflight's stream that completes in the instant its call is cancelled is dropped unrun
+   (documented; no spec of that window yet).
+6. Not modelled or model-checked: the fs2 pull bridge is covered by its small-scope spec only
+   (the bridge is sequential - at most one outstanding `next()` by construction - and its
+   cancel is the neutral cursor's), the blocking cursor (reads on the pool vs cancel vs
+   `close()` exactly once), the Akka / Pekko stages (`NestedStreamsLogic`, `CursorSourceStage` - actor-confined, but their async
    callbacks are not), `StreamedBody.of`, and the jdk engine's `IdleTimeoutPublisher` /
    `DeadlineBodySubscriber` / `BoundedBodyReader`.
 7. The framing spec's two pinned edges are real divergences from the scaladoc model, allowed
    in `classify` - and, by the Lean proof, the only ones. Fixing both framers together (then
    dropping the allowance, and the margin hypothesis of the Lean theorems) is open.
 8. Scopes: TLC configurations are 2 - 3 elements / calls per thread (the largest, 4 million
-   states, takes half the run); Lincheck's 1000 interleavings per scenario is a sample, not a
+   states, takes two minutes); Lincheck's 1000 interleavings per scenario is a sample, not a
    bound (the two historical bugs - the 1.1.5 transform deadlock, the hub's shutdown race -
    showed within 10 s).
 
@@ -555,7 +684,9 @@ is for (revert the fix locally, or run it against the last release jar); a TLA+ 
 a mutant, and an invariant TLC rejects is first read as a fact about the class (see
 `CancelCompletes` in the README) before the spec is weakened; never put an exact state count
 of a counterexample run into a doc (it varies per run); a Lean spec is written from the
-scaladoc / RFC alone, a model follows its code line by line, every model gets a conformance
+scaladoc / RFC alone, extracted code is the shipped Scala (`leanExtract`; a hand-written part
+that mirrors Scala - the framers' stage drivers - follows it line by line and is pinned), every
+model and extraction gets a conformance
 target that is first shown to fail on a bug planted in the Scala code, and a divergence from
 the spec is a theorem (proved the only one, or shown by a computed witness).
 
@@ -798,10 +929,9 @@ Style" and Odersky's "Lean Scala".
   `WsRequestContext.extraParams`) and percent-encodes them - the Play engines since 1.1.5
   (`PlayWSClientEngine.encodeQueryComponent`, RFC 3986: `%20` for a space), the jdk engine
   RFC 3986 too since 1.2.0 (`WireFormat.url`; form encoding, `+`, up to 1.1.5). Up to 1.1.4 the Play engines passed them verbatim: a `#`
-  cut the query off (Pinecone `fetch(ids)` with `doc#0` came back empty), `&` / `=` split a
+  cut the query off (for example, in the ID `doc#0`), `&` / `=` split a
   value. A query written into the endpoint string is not a parameter - the caller encodes it.
-  The Play engines send it byte for byte (openai-scala's SigV4-signed Bedrock GETs build their
-  query there: the sent query must match the signed one); sttp / pekko-http / zio-http
+  The Play engines send it byte for byte, which preserves the query in a signed request; sttp / pekko-http / zio-http
   re-encode it (`a%2Fb%20c` goes out as `a/b+c`, zio-http `a%2Fb+c` - pre-existing). zio-http
   also re-encodes the PATH: `URL.decode` stores decoded segments and zio-http's Netty encoder
   (`URL.encodeHttpPath`) re-encodes each one, keeping only unreserved, `*`, `:`, `@` - every
@@ -836,13 +966,13 @@ Style" and Odersky's "Lean Scala".
   `.mapError(mapHttpStatusErrors)` on engine-level calls. The default `handleErrorCodes` of
   non-streamed calls throws the same structured exception. The akka/pekko `handleException`
   (shared core-akka `StreamFailures`, used by the Play stream and pekko-http engines) passes
-  Cequence exceptions through unwrapped. SSE comment lines (`:`-first keep-alives such as
-  OpenRouter's `: OPENROUTER PROCESSING` or OpenAI's bare `:`) and blank frames are ignored by the
+  library exceptions through unwrapped. SSE comment lines (keep-alives such as
+  `: processing` or a bare `:`) and blank frames are ignored by the
   shared `JsonStreamFrames.parseFrame` (result `Skip`, since 1.1.3 - a comment-only frame used to
   fail the stream as non-JSON) on every engine. An SSE event is a frame with a line STARTING with
   `data:` (with or without the space after the colon; never matched mid-line): its comment lines
   are dropped, CR / CRLF line breaks are normalized, the payload is everything after the prefix;
-  a frame without such a line is a raw payload (Gemini array framing) parsed as is after its
+  a frame without such a line is a raw payload (array framing) parsed as is after its
   leading comment lines; `[DONE]` is matched after trim. Still
   frame-level, not a full SSE parser: multi-line `data:` events are not joined, field lines after
   the data line are not dropped, and the frame delimiter stays `\n\n` by default (servers that
@@ -851,7 +981,7 @@ Style" and Odersky's "Lean Scala".
   `TestServers.repeatedHeaders`): sttp adds each repeat with `DuplicateHeaderBehavior.Add` (its
   default `header(k, v)` REPLACES), zio-http joins them into one field (`joinRepeated`: `, `,
   `; ` for Cookie - its Netty conversion `set`s every name but a few response headers). Up to
-  1.2.0 both sent only the last value (Anthropic's per-flag `anthropic-beta` lines). EXCEPT
+  1.2.0 both sent only the last value for repeated feature-flag headers. EXCEPT
   Content-Type, single-valued: last value wins on every engine (jdk `setHeader`, pekko-http
   `.lastOption`, sttp Replace - its JDK backend sends only the FIRST Content-Type -, zio-http
   `joinRepeated`, Play keeps only the last before `addHttpHeaders` - Play WS uses the FIRST, so
@@ -946,8 +1076,7 @@ Style" and Odersky's "Lean Scala".
 - Public names of the stream layer must not clash with Akka / Pekko / ZIO / fs2 names a user
   imports next to ours (wildcard imports): `AsyncBroadcastHub`, `AsyncScheduler`,
   `AsyncCancellable`, `ByteFraming` (not `BroadcastHub`, `Scheduler`, `Cancellable`,
-  `Framing`) - renamed before the 1.2.0 release, with the main downstream consumer's
-  agreement. Bridge diagnostics are scoped only (`StreamDiagnostics.counted`); there is no
+  `Framing`) - renamed before the 1.2.0 release. Bridge diagnostics are scoped only (`StreamDiagnostics.counted`); there is no
   JVM-wide counter
 - Restricted headers (since 1.2.0): `java.net.http` throws for headers it sets itself (`Host`,
   `Connection`, ...). The jdk engine and the sttp engine ON ITS OWN JDK BACKEND
@@ -1033,8 +1162,8 @@ Style" and Odersky's "Lean Scala".
   oracle - valid nested number-heavy JSON (signed / unsigned exponents, values beyond a double
   or a Long, long decimals) repairs exactly like Jackson / play-json parses it - must stay at
   100% (it was 27%)
-- `AsyncStream` (since 1.2.0) is an initial encoding: an immutable AST of 19 private nodes
-  (`stream/impl/Nodes.scala` - 8 leaves, 11 operators unary on their upstream; second branches
+- `AsyncStream` (since 1.2.0) is an initial encoding: an immutable AST of 20 private nodes
+  (`stream/impl/Nodes.scala` - 9 leaves, 11 operators unary on their upstream; second branches
   are lazy children compiled at run time) dispatched through the `StreamCompiler` visitor, so a
   compiler that misses a node does not compile. Rules for every compiler (neutral, Akka/Pekko,
   fs2, ZIO): compiling is pure - no user thunk runs at compile time, only per run; the spine is
@@ -1127,7 +1256,7 @@ Style" and Odersky's "Lean Scala".
   (rule 1.3: a request from inside it only registers). A cursor that hands a promise to `ec`
   (`SubscriberCursor`, the hub consumer) keeps it reachable for `cancel()` (`delivering`), so
   a cancel in that window still completes the outstanding `next()` with `None`
-- `AsyncCall` (since 1.3.0) is the single-value twin of `AsyncStream`: an initial encoding (7
+- `AsyncCall` (since 1.3.0) is the single-value twin of `AsyncStream`: an initial encoding (9
   leaves, 6 operators unary on their upstream - `stream/impl/CallNodes.scala`; the calls user
   functions return are lazy children compiled per run), a `CallCompiler` visitor for backends
   (`ZioCallCompiler`), and the `Future` interpreter `CallRunner` - a run loop with an explicit
@@ -1152,7 +1281,10 @@ Style" and Odersky's "Lean Scala".
   no request any more; a loser that still ended with an outcome of its own (not the
   interpreter's `RunCancelled`) is reported too. The same on ZIO (`ZioCallCompiler.timeout`:
   the upstream on a daemon fiber, the scopes in a `FiberRef`) - interrupting a fiber would only
-  abandon a `ZIO.fromFuture`. A downstream retry engine's failover listener depends on the
+  abandon a `ZIO.fromFuture`. Without `onLate` too the upstream has a fiber of its own, which an
+  interrupt and a passing limit WAIT for: ZIO's own `timeout` interrupts its loser in the
+  background, so the hooks below an interrupted timeout ran AFTER the outer ones (the plan trees
+  of `CallTreeSpec` found it). A downstream retry engine's failover listener depends on the
   late outcome; the model check found two ways to lose it. A timer the scheduler refuses leaves
   the call unlimited (`onUnscheduled`, else a warning). `traverse` fails fast and cancels the
   running children. On ZIO: time is ZIO's `Clock` (the implicit `AsyncScheduler` is
@@ -1162,7 +1294,7 @@ Style" and Odersky's "Lean Scala".
   sends nothing (no abort for a server to see): a test of "interruption aborts the request"
   waits until the server has the request (the zio-http spec's `EndlessBody`), never a fixed
   sleep. Bridges (`CallDiagnostics.counted`, the same counter as
-  streams): a `Future` leaf on ZIO = 1, a foreign native leaf = 1, own leaves 0 - pinned per
+  streams): a `Future` leaf on ZIO = 1, a foreign native leaf = 1 (a `FutureBackedCall` - Akka's preflight - 0 on the `Future` interpreter), own leaves 0 - pinned per
   engine kind by `CallBridgesSpec` (verification: zio-http, and jdk for the `Future`-based
   ones) and the zio-http spec. The engine twins
   `execXRichCall` default to `AsyncCall.future(execXRich(...))`, so an engine (or a downstream
@@ -1175,6 +1307,40 @@ Style" and Odersky's "Lean Scala".
   the calls per run; a failure there is not offered to `recoverErrors`; every engine runs the testkit scenario
   `TestServers.callTwins` (same request, response, status handling, failures as the Rich
   method; nothing sent while building)
+- Calls and streams together (since 1.3.0; the user asked for every plain call to stay native
+  on ZIO): `AsyncCall.firstCompletedOf` has NO node of its own - it is a `traverse` (parallelism =
+  the number of calls) whose every element "fails" with its own outcome (a private stack-less
+  `FirstOutcome`), so the first outcome decides and the traversal cancels the rest on both
+  interpreters; a Future-leaf loser runs on. `AsyncStream.fromCall` is a leaf (`FromCall`,
+  visitor `fromCall` with a default over `fromCursor` - `CallCursor`, the neutral run; ZIO
+  overrides it with `ZStream.fromZIO`); `unwrapCall` and `evalMapCall` are `flatMapConcat` over
+  it, not nodes of their own (no default is possible for an operator without an `ec`).
+  `CallCursor.cancel()` ends the outstanding `next()` BEFORE it cancels the call - the run's
+  own cancellation must not reach `next()` as a failure (a model check found it). A stream's
+  fold as a call is the call leaf `RunStream` (visitor `runStream`, default a `Future` run of
+  the neutral interpreter; `CallRunner` runs it as a cancellable suspension over
+  `NeutralRunner.startFold`; ZIO runs the compiled ZIO stream with `runFoldZIO`). `zero` is
+  by-name: per run. `preflightCall` has three implementations, each cancellable before it
+  completed (the request is aborted): a native leaf's `NativePreflight.preflightCall` - ZIO's is
+  a `ZioCall` over `ZioBridges.preflightTask` (the same `preflightFiber` as the Future version
+  on a daemon fiber, awaited by the calling fiber; an interrupt interrupts that fiber - the
+  scope closes - and a run delivered in the same instant is released,
+  `PreflightedRun.abandon`; a fiber that ended without delivering fails the call), Akka /
+  Pekko's a `FutureBackedCall` (a `KillSwitches.single` before `prefixAndTail(1)`, a `decided`
+  CAS between result and cancel; 0 bridges on the `Future` interpreter) - and, for any other
+  stream, the call leaf `RunPreflight` (`NeutralRunner.startPreflight`: a cancel before its
+  queued body ran sends no request; a cancel racing the first element cancels the cursor).
+  Once a preflight completed the stream is its consumer's: a call cancelled at that very
+  instant (a `firstCompletedOf` loser, a `timeout`) drops the value and the held request stays
+  open - nothing cancels a value nobody received (documented; a fix needs releasable results at
+  every discard site of both interpreters). `fromCall` starts with the first demand on Akka /
+  Pekko, fs2 and ZIO, and as the neutral run opens, just before its first pull.
+  The fiber's pulls use `ZIO.interruptible`, not `restore`: a fiber forked inside an
+  uninterruptible region INHERITS it (the first version hung on `fiber.interrupt`). The
+  service download twins (`execBytesDownloadCall`, `execStreamDownloadCall`) go straight to
+  the engine like the Future ones. `ServiceWrapper.wrapCall` (default: a Future leaf over
+  `wrap`) is applied per run by every adapter; `LogServiceAdapter` reads the function name
+  where `wrapCall` is invoked and drops a trailing `Call`
 - Never call an upstream `Flow.Subscription` while holding a lock the upstream's thread may
   need: `TransformPublisher` (jdk / zio-http streams) delivers downstream signals under its
   monitor, so its upstream `request` / `cancel` calls are only recorded and issued by one

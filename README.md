@@ -1,5 +1,5 @@
 # WS Client
-[![version](https://img.shields.io/badge/version-1.2.2-green.svg)](https://cequence.io) [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](https://opensource.org/licenses/MIT) [![Follow on X](https://img.shields.io/badge/X-%400xbnd-black?logo=x)](https://x.com/0xbnd) [![Vulnerability scan](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml/badge.svg)](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml) [![new advisories](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Fnew-advisories.json)](docs/dependencies.md) [![last scan](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Flast-scan.json)](docs/dependencies.md)
+[![version](https://img.shields.io/badge/version-1.3.0-green.svg)](CHANGELOG.md) [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](https://opensource.org/licenses/MIT) [![Vulnerability scan](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml/badge.svg)](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml) [![new advisories](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Fnew-advisories.json)](docs/dependencies.md) [![last scan](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Flast-scan.json)](docs/dependencies.md)
 
 A simple and efficient web-service client for Scala: one API to send requests to RESTful services, handle responses and manage errors - on the HTTP backend of your choice.
 
@@ -29,7 +29,7 @@ Add the module of a backend and ask `WSClientEngineRegistry` for an engine - wit
 | `pekko-http` | ws-client-pekko-http | pekko-http | 2.13, 3 | yes - Pekko `Source` |
 | `play-akka-stream` | ws-client-play-akka-stream | Play WS 2.x on Akka | 2.12, 2.13, 3 | yes - Akka `Source` |
 | `play-akka` | ws-client-play-akka | Play WS 2.x on Akka | 2.12, 2.13, 3 | - |
-| `zio-http` | ws-client-zio-http | zio-http + the ZIO runtime | 2.12, 2.13 | yes - `Flow.Publisher`, ZIO `ZStream` |
+| `zio-http` | ws-client-zio-http | zio-http + the ZIO runtime | 2.12, 2.13, 3.3+ | yes - `Flow.Publisher`, ZIO `ZStream` |
 | `sttp` | ws-client-sttp | sttp client4 (any sttp `Future` backend) | 2.12, 2.13 | - |
 | `jdk` | ws-client-jdk | `java.net.http.HttpClient` (JDK 11+) | 2.12, 2.13, 3 | yes - `Flow.Publisher` |
 
@@ -55,13 +55,13 @@ The currently supported Scala versions are **2.12, 2.13** and **3** for the core
 To install the library, add the following dependency to your *build.sbt*
 
 ```
-"io.cequence" %% "ws-client-play-akka" % "1.2.2"     // Akka-based (Play WS 2.x)
+"io.cequence" %% "ws-client-play-akka" % "1.3.0"     // Akka-based (Play WS 2.x)
 ```
 
 or, for the Pekko flavor:
 
 ```
-"io.cequence" %% "ws-client-play-pekko" % "1.2.2"    // Pekko-based (Play WS 3.x)
+"io.cequence" %% "ws-client-play-pekko" % "1.3.0"    // Pekko-based (Play WS 3.x)
 ```
 
 or to *pom.xml* (if you use maven)
@@ -70,14 +70,14 @@ or to *pom.xml* (if you use maven)
 <dependency>
     <groupId>io.cequence</groupId>
     <artifactId>ws-client-play-akka_2.12</artifactId>
-    <version>1.2.2</version>
+    <version>1.3.0</version>
 </dependency>
 ```
 
 If you only need the core abstractions without Akka/Pekko dependencies:
 
 ```
-"io.cequence" %% "ws-client-core" % "1.2.2"
+"io.cequence" %% "ws-client-core" % "1.3.0"
 ```
 
 Any other backend goes in the same way, by its module name from the table above - e.g. `ws-client-jdk` for a client without Akka, Pekko or Play WS. Use one version for all ws-client artifacts.
@@ -120,6 +120,7 @@ The same engine serves any number of sites - pass another `SiteBinding`. See [Si
 ## Good to know ⚠️
 
 - **The Akka and Pekko flavors are mutually exclusive on one classpath** - they share package and class names, so code compiles unchanged against either. Set `ws-client.strict-classpath = true` in CI to fail on a mix.
+- **The Akka flavor is kept for historical reasons.** It stays on Akka 2.6, the last Apache-2.0 line (2.6.21, no more fixes). Every later Akka release was published under the Business Source License 1.1, which requires a commercial license for production use - and every Akka release that is still maintained is under it - so ws-client does not move to them. New projects should use the Pekko flavor (`ws-client-play-pekko-stream`, `ws-client-play-pekko`, `ws-client-pekko-http` - Apache 2.0, the same ws-client class names) or an engine that needs neither: `ws-client-jdk`, `ws-client-zio-http`, `ws-client-sttp` (the only options on Scala 2.12). Details: [Akka's license and what to use instead](docs/compatibility.md#the-akka-flavor-is-kept-for-historical-reasons).
 - **Use one version for all ws-client artifacts.**
 - **No logging backend is shipped** (SLF4J API only). Keep `play.shaded.ahc.org.asynchttpclient.netty.handler` at `INFO` or above: at `DEBUG` Play's shaded AsyncHttpClient logs complete request headers, including `Authorization`.
 - **Upgrading from ≤ 0.8.1:** `ws-client-play` / `ws-client-play-stream` were renamed to `ws-client-play-akka` / `ws-client-play-akka-stream` - exclude the old artifacts.
@@ -190,6 +191,65 @@ Bundled inside other jars (shaded or vendored - not visible as dependencies):
 | `org.playframework:shaded-asynchttpclient` | `org.asynchttpclient:async-http-client` | 2.16.1 |
 | `org.playframework:shaded-oauth` | `oauth.signpost:signpost-core` | 2.1.1 |
 <!-- dependency-matrix:end -->
+
+## Verification 🔬
+
+The pure parts of the library and the concurrent cores of its stream layer are checked beyond
+example tests, in four layers: bounded-exhaustive specs (every input of a small scope), model
+checks of the real classes under the interleavings of a scenario (Lincheck), TLA+ specs of the
+synchronization designs (every interleaving of a model, with seeded bugs that must be rejected)
+and [Lean 4](https://lean-lang.org) proofs. The proofs are about the shipped Scala itself: a
+translator reads the source and fails on anything it cannot translate, and a conformance run
+executes the shipped code and the compiled Lean on the same random cases (20,000 per piece by
+default, 500,000 in the audit run).
+
+**What is proved** (headline theorems, standard axioms only; `formal/lean/check.sh`):
+
+| Piece | Theorems | What holds |
+|---|---:|---|
+| Delimiter framers (`ByteFraming.delimiter`, the jdk / zio-http SSE framer) | 30 (11 of them stated twice: about the model and about the extracted code) | For every chunking of an input of at most `Int.MaxValue - 8` bytes IN TOTAL: the frames are the scaladoc's reference, except two named edges at the frame limit - proved the only differences - and no `Int` overflow, no array exception. A longer stream (a long-lived SSE connection past 2 GiB) is outside the proofs |
+| Query encoding (`WireFormat.url`) | 3 | For every text: exactly RFC 3986 percent-encoding; a strict reader takes back exactly the parameters, for any base without a `#` |
+| Multipart parameter encoding | 7 | For every text: the WHATWG encoding; an encoded value never leaves its parameter (a backslash in a name goes out as browsers send it, which an RFC 9110 reader takes as an escape - shown by a proved witness) |
+| SSE frame parsing (`JsonStreamFrames.parseFrame`) | 2 | For every frame: exactly its scaladoc's line rules, fast path and joined-content search included (the JSON parse and its error messages are not modelled) |
+| `AsyncCall` run loop (a model extracted from the Scala the tests run) | 11 | The frame-stack machine ends with the plan's meaning, for every plan, and never holds more frames than the plan's nesting depth |
+
+**How much code that is** (generated by `formal/coverage.py`). A `✔` means the layer is about
+that code. In the Lean column, `proved` is a proof about the code's own lines, `model` a proved
+model that the code is compared with, `conformance` a hand-written Lean driver that is run
+against the shipped code:
+
+<!-- verification-stats:start -->
+<!-- generated by formal/coverage.py --write - do not edit -->
+
+| Shipped code | Lines | Lean | TLA+ | Lincheck | Small-scope |
+|---|---:|:---:|:---:|:---:|:---:|
+| Query encoding: `WireFormat.encodeQueryComponent`, `url` | 20 | proved |  |  |  |
+| Multipart parameter encoding: `MultipartParams` | 8 | proved |  |  |  |
+| SSE frames: `JsonStreamFrames.parseFrame` | 52 | proved |  |  |  |
+| Both delimiter framers: the two `DelimiterFramer` classes | 133 | proved |  |  | ✔ |
+| `ByteFraming.delimiter`, the stage that runs a framer | 21 | conformance |  |  | ✔ |
+| `TransformPublisher`, the jdk / zio-http stream stage | 241 |  | ✔ | ✔ |  |
+| Bridges: `CursorPublisher`, `SubscriberCursor`, `AsyncBroadcastHub`, `ZioCursor` | 789 |  | ✔ | ✔ |  |
+| The neutral preflight, `NeutralRunner.startPreflight` | 45 |  | ✔ | ✔ |  |
+| `AsyncCall` run loop: `CallRunner` | 520 | model | ✔ | ✔ | ✔ |
+| ZIO timeout helper lifetime: `ZioCallCompiler.awaitWithin` | 16 |  | ✔ |  | ✔ |
+| `AsyncCall` on ZIO, remaining compiler code: `ZioCallCompiler` | 241 |  |  |  | ✔ |
+| Stream operators: the neutral, Akka / Pekko, fs2 and ZIO interpreters | 2,671 |  |  |  | ✔ |
+| Everything else: the engines, adapters, `json-repair`, the rest of the stream layer (tests only) | 12,775 | | | | |
+| **Shipped code** | **17,532** | | | | |
+| **Lines the layer covers** | | 213 (1.2%) | 1,611 (9.2%) | 1,595 (9.1%) | 3,602 (20.5%) |
+
+Of the 17,532 lines of shipped code (the handwritten `src/main` Scala and Java of every published module, comments and blank lines left out), **213 (1.2%) are proved for every input**, 520 more are the run loop of `AsyncCall`, whose model is proved and which is compared with it, and **4,757 (27.1%) are in a unit that at least one layer checks**. The Lean column counts only the lines the extractor translated: a proof is about exactly those (the framers' for inputs of at most `Int.MaxValue - 8` bytes).
+
+Size of the checks: Lean 8,427 lines (1,840 of them generated by the extractors), 288 theorems and lemmas, 54 headline theorems; TLA+ 9 specs in 2,327 lines, 36 configurations, 41 mutants (each a seeded bug a check must reject).
+<!-- verification-stats:end -->
+
+These are not test-coverage percentages. The proofs cover the pure pieces that are self-contained
+and have an exact specification; the code outside the units above (the HTTP engines, the
+adapters, `json-repair`) is covered by the example-based, differential and engine-scenario tests
+only. TLA+ and Lincheck say something about a class's synchronization, and a small-scope spec
+compares an implementation with a model on a small scope - none of them is line coverage. What
+each layer does not say is listed in [Verification](docs/verification.md#not-covered-yet).
 
 ## Documentation 📚
 
