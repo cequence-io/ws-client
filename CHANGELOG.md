@@ -4,7 +4,7 @@ Release notes of ws-client, newest first. **Behavior change** marks what existin
 Use one version for all ws-client artifacts on a classpath (see
 [Compatibility and upgrading](docs/compatibility.md)).
 
-## 1.3.0 (2026-12-01) - native calls
+## 1.3.0 (2026-12-02) - native calls
 
 **New**
 
@@ -55,7 +55,6 @@ Use one version for all ws-client artifacts on a classpath (see
   the enclosing termination hooks.
 - `AsyncCall.firstCompletedOf` reads lazy contenders when the race runs. An exception while
   enumerating them is delivered through the call’s failure channel.
-
 - `AsyncCall.traverse` evaluates each item’s callback only after admitting its child run.
   A synchronously failing item can now prevent later callbacks from starting work.
 - A ZIO timeout with `onLate` now inherits the upstream fiber’s `FiberRef` updates when the
