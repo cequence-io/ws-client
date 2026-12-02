@@ -32,7 +32,7 @@ object ReleaseChecks extends AutoPlugin {
   override def requires = MimaPlugin
   override def trigger = allRequirements
 
-  val previousVersion = "1.2.2"
+  val previousVersion = "1.3.0"
 
   /** The Scala binary versions each module was published for in [[previousVersion]]. */
   val publishedInPrevious: Map[String, Set[String]] = Map(
@@ -45,7 +45,7 @@ object ReleaseChecks extends AutoPlugin {
     "ws-client-fs2" -> Set("2.12", "2.13", "3"),
     "ws-client-zio" -> Set("2.12", "2.13", "3"),
     "ws-client-sttp" -> Set("2.12", "2.13"),
-    "ws-client-zio-http" -> Set("2.12", "2.13"),
+    "ws-client-zio-http" -> Set("2.12", "2.13", "3"),
     "ws-client-core-pekko" -> Set("2.13", "3"),
     "ws-client-play-pekko" -> Set("2.13", "3"),
     "ws-client-play-pekko-stream" -> Set("2.13", "3"),
