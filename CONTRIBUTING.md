@@ -432,7 +432,8 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
   `sbt +mimaReportBinaryIssues` (against 1.3.0, see `project/ReleaseChecks.scala`) and
   `sbt +tastyCheck +classVersionCheck` on Java 17 (releases are built on 17 too): nothing but
   `classVersionCheck` catches a class Java 11 cannot load. A second job (`newest-jdk`, since
-  1.3.1) runs `sbt +Test/compile` and `sbt test` (Scala 2.13) on the newest JDK, 27 - there the
+  1.3.1) runs `sbt +Test/compile` and `sbt test` (Scala 2.13) on JDK 25 (the LTS) and the newest
+  JDK, 27 - both offer the post-quantum key exchange, so its tests run there. On them the
   3.2-line modules compile with `-release:11` (`project/Scala32OnNewerJdk.scala`: Scala 3.2.2
   cannot read the class files of JDK 27's own library; on JDK 17 the flag is not added, so
   release artifacts are unchanged)
@@ -441,9 +442,11 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
   server that accepts only that group, with a never-trusted self-signed certificate; the
   verdict is the server picking its certificate, which the JDK does only once it agreed on a
   group (an alert from the client is not reliable - it may close before the server reads it).
-  The jdk spec's control checks the probe both ways (a default `java.net.http` client passes, one
-  restricted to `x25519, secp256r1` gets "No common named group"). Skipped on a JDK without the
-  group (before 27). The TLS test servers' key manager wraps the JDK's: it must forward the
+  The jdk spec's control checks the probe both ways (a default `java.net.http` client passes, an
+  `SSLSocket` restricted to `x25519, secp256r1` gets "No common named group" - not an
+  `HttpClient` with those `sslParameters`: on JDK 25 java.net.http drops their named groups).
+  Skipped on a JDK without the group (JDK 25.0.5+ and 27+ have it; 17 and 21 do not yet). The
+  TLS test servers' key manager wraps the JDK's: it must forward the
   `SSLEngine` twins too (`chooseEngineServerAlias` - `HttpsServer` runs an SSLEngine;
   `X509ExtendedKeyManager`'s default returns null, i.e. no certificate). `TlsAttempt` counts
   the server's certificate picks, and every "reject" test asserts at least one - so a

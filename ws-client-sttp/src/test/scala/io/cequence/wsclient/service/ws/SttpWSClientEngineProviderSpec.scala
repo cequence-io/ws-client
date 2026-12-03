@@ -47,13 +47,16 @@ class SttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
-    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (27+)" in {
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (25.0.5+, 27+)" in {
       import io.cequence.wsclient.testkit.TestServers.{
         keyExchangeProbe,
         tlsSupportsGroup,
         X25519MLKEM768
       }
-      assume(tlsSupportsGroup(X25519MLKEM768), s"this JDK's TLS has no $X25519MLKEM768 (27+)")
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+      )
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try keyExchangeProbe(engine).verdict shouldBe Right(())
       finally engine.close()

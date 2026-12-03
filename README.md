@@ -52,7 +52,7 @@ A stream consumed in its engine's own library is that engine's own stream - noth
 
 The currently supported Scala versions are **2.12, 2.13** and **3** for the core and the Akka-based modules, and **2.13** and **3** for the Pekko-based modules (per module: [Compatibility and upgrading](docs/compatibility.md#scala-versions)).
 
-**Java:** every module needs **Java 11** or newer (no Java 8). **Post-quantum encryption** needs **Java 27** or newer - see [Post-quantum TLS](#post-quantum-tls-).
+**Java:** every module needs **Java 11** or newer (no Java 8). **Post-quantum encryption** needs **Java 25.0.5+** or **Java 27+** - see [Post-quantum TLS](#post-quantum-tls-).
 
 To install the library, add the following dependency to your *build.sbt*
 
@@ -131,7 +131,7 @@ Details for each: [Compatibility and upgrading](docs/compatibility.md). What cha
 
 ## Post-quantum TLS 🔒
 
-**On Java 27+ every engine encrypts with a post-quantum key exchange - no ws-client setting needed.** All engines use the JDK's TLS, and JDK 27 offers the hybrid key exchange `X25519MLKEM768` (ML-KEM-768 combined with X25519, [JEP 527](https://openjdk.org/jeps/527)) first, by default; every engine negotiates it with a server that supports it (tested for each engine since 1.3.1). That protects recorded traffic against decryption by a future quantum computer ("harvest now, decrypt later"). On Java 11-26 the key exchange is classical (X25519, P-256, ...).
+**On Java 25.0.5+ and Java 27+ every engine encrypts with a post-quantum key exchange - no ws-client setting needed.** All engines use the JDK's TLS, and JDK 27 - like JDK 25 from 25.0.5 (October 2026), which got it as a backport - offers the hybrid key exchange `X25519MLKEM768` (ML-KEM-768 combined with X25519, [JEP 527](https://openjdk.org/jeps/527)) first, by default; every engine negotiates it with a server that supports it (tested for each engine since 1.3.1). That protects recorded traffic against decryption by a future quantum computer ("harvest now, decrypt later"). On older Java the key exchange is classical (X25519, P-256, ...): Java 21 gets the backport in 21.0.14 (due January 2027 - check its release notes for whether it is on by default), Oracle JDK 17 in 17.0.22, OpenJDK 17 and Java 11 not at all so far.
 
 **By default the JDK falls back to weaker encryption** when a server lacks the stronger one: a classical key exchange for a server without the hybrid, TLS 1.2 (which has no hybrid) for a server without TLS 1.3. To **refuse every fallback**, start the JVM with:
 
@@ -154,6 +154,7 @@ jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
 
 Not `-Djdk.tls.client.cipherSuites`: `zio-http` and the Play engines set their own cipher list and ignore it. Each of these settings was checked on all eight engines (JDK 27), and the strict set against real APIs.
 
+- **Only on Java 25.0.5+ / 27+.** On an older Java the `jdk.tls.namedGroups` line names no group that Java knows, and TLS cannot start at all: every TLS connection of the JVM fails (`IllegalArgumentException: System property jdk.tls.namedGroups(...) contains no supported named groups`, then `NoClassDefFoundError: Could not initialize class sun.security.ssl.NamedGroup$SupportedGroups`). Nothing falls back - but the failure can surface badly: as a misleading connection error, as a request that never completes, or - on `pekko-http`, through Pekko's `jvm-exit-on-fatal-error` - as the JVM shutting down.
 - **Set them when the JVM starts** - on the command line, in `JAVA_TOOL_OPTIONS`, or as sbt `javaOptions` with `fork := true`: the JDK reads them once.
 - **Servers without the hybrid then fail the handshake** - in December 2026 for instance AWS Bedrock's runtime endpoints and Azure OpenAI. Check the servers you call first.
 - **They apply to the whole JVM** - every other TLS client in it (database drivers, cloud SDKs) too. A library with a TLS stack of its own (e.g. a gRPC client on BoringSSL) is not covered.

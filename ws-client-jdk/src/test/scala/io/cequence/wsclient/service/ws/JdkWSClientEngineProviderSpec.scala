@@ -62,7 +62,10 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       import java.net.http.{HttpClient, HttpRequest, HttpResponse}
       import scala.concurrent.Future
 
-      assume(tlsSupportsGroup(X25519MLKEM768), s"this JDK's TLS has no $X25519MLKEM768 (27+)")
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+      )
       def get(client: HttpClient)(url: String): Future[Any] =
         Future(
           client.send(
@@ -75,23 +78,38 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       keyExchangeProbeWith(X25519MLKEM768)(get(HttpClient.newHttpClient())).verdict shouldBe
         Right(())
 
-      // a client restricted to the classical groups does not
-      val classical = new javax.net.ssl.SSLParameters()
-      setNamedGroups(classical, Seq("x25519", "secp256r1"))
-      val probe = keyExchangeProbeWith(X25519MLKEM768)(
-        get(HttpClient.newBuilder().sslParameters(classical).build())
-      )
+      // a client restricted to the classical groups does not - a plain SSLSocket: java.net.http
+      // drops the named groups of the SSLParameters it is given on JDK 25 (25.0.5), JDK 27
+      // applies them
+      def classicalGet(url: String): Future[Any] = Future {
+        val uri = URI.create(url)
+        val context = javax.net.ssl.SSLContext.getInstance("TLS")
+        context.init(null, null, null)
+        val socket = context.getSocketFactory
+          .createSocket(uri.getHost, uri.getPort)
+          .asInstanceOf[javax.net.ssl.SSLSocket]
+        try {
+          val parameters = socket.getSSLParameters
+          setNamedGroups(parameters, Seq("x25519", "secp256r1"))
+          socket.setSSLParameters(parameters)
+          socket.startHandshake()
+        } finally socket.close()
+      }
+      val probe = keyExchangeProbeWith(X25519MLKEM768)(classicalGet)
       probe.noCommonGroup shouldBe true
       probe.verdict.isLeft shouldBe true
     }
 
-    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (27+)" in {
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (25.0.5+, 27+)" in {
       import io.cequence.wsclient.testkit.TestServers.{
         keyExchangeProbe,
         tlsSupportsGroup,
         X25519MLKEM768
       }
-      assume(tlsSupportsGroup(X25519MLKEM768), s"this JDK's TLS has no $X25519MLKEM768 (27+)")
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+      )
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try keyExchangeProbe(engine).verdict shouldBe Right(())
       finally engine.close()

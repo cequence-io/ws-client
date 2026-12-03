@@ -9,8 +9,8 @@ Use one version for all ws-client artifacts on a classpath (see
 **Security**
 
 - **Post-quantum TLS:** every engine negotiates the hybrid key exchange `X25519MLKEM768`
-  (ML-KEM-768 with X25519) on JDK 27+, which offers it first by default - now a test for each
-  engine, run in CI on JDK 27. ws-client never sets the key exchange groups, so the JDK decides;
+  (ML-KEM-768 with X25519) on JDK 27+ and JDK 25.0.5+, which offer it first by default - now a
+  test for each engine, run in CI on JDK 25 and 27. ws-client never sets the key exchange groups, so the JDK decides;
   on older JDKs the key exchange stays classical. See
   [Post-quantum TLS](docs/compatibility.md#post-quantum-tls).
 
@@ -28,8 +28,8 @@ Use one version for all ws-client artifacts on a classpath (see
 
 **Docs**
 
-- **README: Java versions and post-quantum TLS.** Java 11+ for every module, Java 27+ for the
-  post-quantum key exchange; how to refuse a fallback to weaker TLS (hybrid key exchange only,
+- **README: Java versions and post-quantum TLS.** Java 11+ for every module, Java 25.0.5+ or 27+
+  for the post-quantum key exchange; how to refuse a fallback to weaker TLS (hybrid key exchange only,
   TLS 1.3 only, AES-256 only) - which JVM settings every engine honors (checked on all eight:
   `jdk.tls.client.cipherSuites` is ignored by `zio-http` and the Play engines, the
   `jdk.tls.disabledAlgorithms` security property is not).

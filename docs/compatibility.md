@@ -111,7 +111,7 @@ own dependencies need it - build theirs with Scala 3.3 LTS, as does `zio-http` (
 Every module needs **Java 11+** (no Java 8): ws-client's own classes target Java 11 (a release
 check fails on any newer class file), and so do the dependencies' - with one exception the
 engines never load (below). CI runs the tests on Java 17 and, since 1.3.1, on the newest JDK
-(27); the Scala 2.13 suite was also run on Java 11 for 1.3.1. Post-quantum TLS needs Java 27+
+(27); the Scala 2.13 suite was also run on Java 11 for 1.3.1. Post-quantum TLS needs Java 25.0.5+ or 27+
 ([below](#post-quantum-tls)).
 
 - `ws-client-jdk` - and `ws-client-sttp` on its default backend - run on `java.net.http`, which
@@ -133,14 +133,16 @@ ws-client has no TLS stack of its own: every engine (the Play engines' shaded As
 and zio-http on Netty, pekko-http, `java.net.http` for jdk / sttp) uses the JDK's TLS, and none
 sets the key exchange groups. So the JDK decides:
 
-- **JDK 27+** offers the post-quantum hybrid key exchange **`X25519MLKEM768`** (ML-KEM-768 with
+- **JDK 27+** - and **JDK 25 from 25.0.5** (October 2026; the JEP 527 backport in OpenJDK
+  25u, so every vendor's build) - offer the post-quantum hybrid key exchange **`X25519MLKEM768`** (ML-KEM-768 with
   X25519, [JEP 527](https://openjdk.org/jeps/527)) first, by default, on TLS 1.3 - and every
   engine negotiates it with a server that supports it (tested for each engine since 1.3.1,
   against a server that accepts nothing else). That protects recorded traffic against later
   decryption by a quantum computer. A server without it gets a classical group from the same
   list - nothing fails.
-- **Older JDKs** offer only classical groups (X25519, P-256, ...), unless your JDK vendor
-  backported the hybrid.
+- **Older JDKs** offer only classical groups (X25519, P-256, ...). The backport is fixed for
+  JDK 21.0.14 (OpenJDK and Oracle; due January 2027 - whether it is on by default there, its
+  release notes will tell) and for Oracle JDK 17.0.22; OpenJDK 17 and JDK 11 have none so far.
 - Setting **`jdk.tls.namedGroups`** replaces the JDK's list: keep `X25519MLKEM768` in it, first.
   `-Djdk.tls.namedGroups=X25519MLKEM768` alone makes the hybrid mandatory: a server without it
   then fails the handshake (on `zio-http` a `CequenceWSException` saying the connection closed
@@ -166,6 +168,17 @@ example in the [README](../README.md#post-quantum-tls-)). Against real APIs the 
 kept OpenAI, Anthropic, Gemini and Bedrock's `bedrock-mantle` endpoint working and refused
 Bedrock's runtime endpoint, which had no hybrid (2026-12-03). The JDK reads all of these once,
 at start.
+
+**Only on a JDK with the hybrid (25.0.5+, 27+).** On JDK 11, 17 or 21 the hybrid-only
+`jdk.tls.namedGroups` names no group the JDK knows: TLS cannot start, and every TLS connection
+of the JVM fails - `ExceptionInInitializerError` (`IllegalArgumentException: System property
+jdk.tls.namedGroups(...) contains no supported named groups`) at the first use, then
+`NoClassDefFoundError: Could not initialize class sun.security.ssl.NamedGroup$SupportedGroups`.
+That fails closed, but the engines report it differently - some badly (2026-12-03, ws-client
+1.3.1-SNAPSHOT): `pekko-http` lets the error reach Pekko, whose `jvm-exit-on-fatal-error` stops
+the JVM; on JDK 21 a request on `jdk` and the Play stream engines may never complete; `jdk` on
+JDK 11 / 17 reports the remote host closing the connection, before any byte was sent; `zio-http`
+an empty `ClosedChannelException`.
 
 Support is a property of each server, not of a host name: one name can lead to servers with
 different TLS stacks - for instance an API whose IPv4 address negotiated the hybrid while its

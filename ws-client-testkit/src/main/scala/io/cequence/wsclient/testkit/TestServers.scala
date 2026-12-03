@@ -483,15 +483,15 @@ object TestServers {
   }
 
   /**
-   * The hybrid post-quantum TLS 1.3 key exchange: ML-KEM-768 combined with X25519. JDK 27+
-   * implements it and offers it first by default (JEP 527).
+   * The hybrid post-quantum TLS 1.3 key exchange: ML-KEM-768 combined with X25519. JDK 27 and
+   * JDK 25 from 25.0.5 (the JEP 527 backport) implement it and offer it first by default.
    */
   val X25519MLKEM768 = "X25519MLKEM768"
 
   /**
    * Whether this JVM's TLS implements the key exchange `group` (e.g. [[X25519MLKEM768]]: JDK
-   * 27+). Read from a throwaway `SSLContext`, never `SSLContext.getDefault`, which would
-   * initialize the JVM-wide default context.
+   * 25.0.5+, 27+). Read from a throwaway `SSLContext`, never `SSLContext.getDefault`, which
+   * would initialize the JVM-wide default context.
    */
   def tlsSupportsGroup(group: String): Boolean =
     Try {
