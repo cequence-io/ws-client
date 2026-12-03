@@ -85,7 +85,12 @@ final class JdkWSClientEngine private[ws] (
       case HttpVersion.Http11 => builder.version(HttpClient.Version.HTTP_1_1)
       case HttpVersion.Http2  => builder.version(HttpClient.Version.HTTP_2)
     }
-    builder.build()
+    // on Java 21 building the client initializes TLS: a JVM whose TLS cannot start fails it
+    // with a LinkageError - fatal to Scala, so it would escape the caller's future
+    try builder.build()
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("create the HTTP client", e)
+    }
   }
 
   // java.net.http has no defaults of its own - without the per-field resolution a
@@ -646,6 +651,8 @@ final class JdkWSClientEngine private[ws] (
       site.createURL(Some(endPoint), endPointParam),
       params ++ extraStringParams
     )
+    // an https request in a JVM whose TLS cannot start fails here, with the cause named
+    TlsPreflight.check(url)
 
     val builder = HttpRequest.newBuilder(requestUri(url, site, endPoint))
     timeouts.requestTimeout.foreach(ms => builder.timeout(Duration.ofMillis(ms)))
@@ -718,8 +725,10 @@ final class JdkWSClientEngine private[ws] (
         s"response body not received within $requestTimeoutMs ms"
       )
 
-    try
-      client.sendAsync(request.build(), handler).whenComplete {
+    try {
+      // the request first: building it checks that TLS can start (before the client exists)
+      val built = request.build()
+      client.sendAsync(built, handler).whenComplete {
         (
           response,
           error
@@ -728,7 +737,11 @@ final class JdkWSClientEngine private[ws] (
           else promise.trySuccess(response)
           ()
       }
-    catch { case NonFatal(e) => promise.tryFailure(e) }
+    } catch {
+      case NonFatal(e) => promise.tryFailure(e)
+      case e: LinkageError =>
+        promise.tryFailure(TlsPreflight.linkageFailure("send the request", e))
+    }
 
     promise.future.map { rawResponse =>
       val charset = EngineSupport.charsetOf(

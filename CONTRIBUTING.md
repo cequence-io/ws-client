@@ -451,6 +451,25 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
   `X509ExtendedKeyManager`'s default returns null, i.e. no certificate). `TlsAttempt` counts
   the server's certificate picks, and every "reject" test asserts at least one - so a
   server-side handshake failure cannot pass as the client rejecting the certificate
+- A JVM whose TLS cannot start (since 1.3.1): a JVM-wide setting can stop TLS altogether (the
+  hybrid-only `jdk.tls.namedGroups` on Java 11 / 17 / 21), and the JDK then throws
+  `ExceptionInInitializerError` / `NoClassDefFoundError` - fatal to Scala's `NonFatal` (a
+  promise never completed) and to Pekko (`jvm-exit-on-fatal-error` stops the JVM).
+  `TlsPreflight` (core) builds a ClientHello in memory once per JVM; every engine calls it
+  before an https request (jdk / Play: request builder; sttp / pekko-http: before the send;
+  zio-http: `buildRequest`) and fails the request, call or stream with a `CequenceWSException`
+  naming the cause - pekko-http never gets the request. `TlsPreflight.linkageFailure` turns a
+  `LinkageError` from creating an HTTP client (java.net.http's and AHC's need a TLS engine on
+  Java 21, where creating one fails already) into the same exception; pekko-http's pool creates
+  a TLS engine for every connection (`TLSPlacebo`, on a dispatcher thread), so there
+  `failureForEveryConnection` fails http requests too. Each engine module's `*BrokenTlsSpec` runs `BrokenTlsContract` (testkit) in
+  a JVM of its own, started with `-Djdk.tls.namedGroups=ws-client-no-such-group` (a group no
+  JDK has - TLS cannot start on any Java): https GET / POST / call / stream fail within 20 s,
+  naming the cause, without opening a connection; http still works or fails as clearly. The
+  build's `brokenTlsJvm` setting puts the spec in that JVM (its own `testGrouping` group);
+  run anywhere else it cancels itself. `-Dwsclient.brokenTls.javaHome=<JDK home>` runs that JVM
+  on another Java: the CI job `broken-tls` does on 11 and 21 (`sbt +test` covers 17,
+  `newest-jdk` 25 and 27)
 - The forked test JVMs of core, core-akka and core-pekko run in `target/`: TestNG (the Reactive
   Streams TCK suites) writes report files into the working directory
 

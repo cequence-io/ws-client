@@ -131,7 +131,9 @@ engines never load (below). CI runs the tests on Java 17 and, since 1.3.1, on th
 
 ws-client has no TLS stack of its own: every engine (the Play engines' shaded AsyncHttpClient
 and zio-http on Netty, pekko-http, `java.net.http` for jdk / sttp) uses the JDK's TLS, and none
-sets the key exchange groups. So the JDK decides:
+sets the key exchange groups. So the JDK decides (one exception: with netty-tcnative on the
+classpath, Netty and so `zio-http` run TLS on OpenSSL / BoringSSL instead - then the JDK's
+settings below do not apply to `zio-http`):
 
 - **JDK 27+** - and **JDK 25 from 25.0.5** (October 2026; the JEP 527 backport in OpenJDK
   25u, so every vendor's build) - offer the post-quantum hybrid key exchange **`X25519MLKEM768`** (ML-KEM-768 with
@@ -173,12 +175,18 @@ at start.
 `jdk.tls.namedGroups` names no group the JDK knows: TLS cannot start, and every TLS connection
 of the JVM fails - `ExceptionInInitializerError` (`IllegalArgumentException: System property
 jdk.tls.namedGroups(...) contains no supported named groups`) at the first use, then
-`NoClassDefFoundError: Could not initialize class sun.security.ssl.NamedGroup$SupportedGroups`.
-That fails closed, but the engines report it differently - some badly (2026-12-03, ws-client
-1.3.1-SNAPSHOT): `pekko-http` lets the error reach Pekko, whose `jvm-exit-on-fatal-error` stops
-the JVM; on JDK 21 a request on `jdk` and the Play stream engines may never complete; `jdk` on
-JDK 11 / 17 reports the remote host closing the connection, before any byte was sent; `zio-http`
-an empty `ClosedChannelException`.
+`NoClassDefFoundError: Could not initialize class sun.security.ssl...SupportedGroups`. Since
+1.3.1 the engines check once per JVM (a TLS ClientHello built in memory) and fail an https
+request, call or stream at once with a `CequenceWSException` - "TLS cannot start in this JVM",
+the JDK's reason and the TLS settings set - without connecting. On JDK 21 creating a TLS engine
+already fails, and most HTTP libraries create one for any client or connection: there `jdk`,
+`pekko-http` and the Play engines fail http requests the same way, and `sttp` fails at engine
+creation; `zio-http` still serves http (on JDK 11 / 17 every engine does). CI runs every engine in a
+JVM whose TLS cannot start, on JDK 11, 17, 21, 25 and 27. Up to 1.3.0 the engines reported
+it badly: `pekko-http` let the error reach Pekko, whose `jvm-exit-on-fatal-error` stopped the
+JVM; on JDK 21 a request on `jdk` and the Play stream engines could never complete; `jdk` on
+JDK 11 / 17 reported the remote host closing the connection, before any byte was sent;
+`zio-http` an empty `ClosedChannelException`.
 
 Support is a property of each server, not of a host name: one name can lead to servers with
 different TLS stacks - for instance an API whose IPv4 address negotiated the hybrid while its

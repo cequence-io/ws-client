@@ -24,6 +24,7 @@ import play.api.libs.ws.JsonBodyWritables._
 
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 /**
  * The Play WS (Akka) streaming flavor of the site-stateless engine - a strict superset of
@@ -272,6 +273,13 @@ class PlayWSStreamClientEngine(
         .map(_.asByteBuffer)
     )
 
+  // a request that cannot be built (e.g. an https request in a JVM whose TLS cannot start) fails
+  // the stream instead of throwing at the call
+  private def failingSource(body: => Source[ByteString, NotUsed])
+    : Source[ByteString, NotUsed] =
+    try body
+    catch { case NonFatal(e) => Source.failed(e) }
+
   override def execRawStream(
     site: SiteBinding,
     endPoint: String,
@@ -280,7 +288,7 @@ class PlayWSStreamClientEngine(
     params: Seq[(String, Option[Any])],
     bodyParams: Seq[(String, Option[JsValue])],
     extraHeaders: Seq[(String, String)]
-  ): Source[ByteString, NotUsed] = {
+  ): Source[ByteString, NotUsed] = failingSource {
     val prefix = serviceAndEndpoint(site, Some(endPoint))
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)

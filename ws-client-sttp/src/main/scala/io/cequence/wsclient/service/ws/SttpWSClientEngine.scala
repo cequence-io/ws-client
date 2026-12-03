@@ -517,6 +517,18 @@ final class SttpWSClientEngine private[ws] (
     endPointForLogging: Option[String],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] =
+    // an https request in a JVM whose TLS cannot start fails here, with the cause named
+    TlsPreflight.failureFor(request.uri.toString) match {
+      case Some(tlsFailure) => Future.failed(tlsFailure)
+      case None             => send(site, request, endPointForLogging, acceptableStatusCodes)
+    }
+
+  private def send(
+    site: SiteBinding,
+    request: Request[String],
+    endPointForLogging: Option[String],
+    acceptableStatusCodes: Seq[Int]
+  ): Future[RichResponse] =
     request
       .response(asBytesWithDeadline(System.nanoTime() + requestTimeoutMs * 1000000L))
       .send(backend)
@@ -573,7 +585,12 @@ object SttpWSClientEngine {
       )
     }.getOrElse(optionsWithTimeout)
 
-    HttpClientFutureBackend(options)
+    // the backend builds a java.net.http HttpClient, which on Java 21 initializes TLS: a JVM
+    // whose TLS cannot start fails it with a LinkageError - an exception instead
+    try HttpClientFutureBackend(options)
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("create the HTTP client", e)
+    }
   }
 
   // sttp's SttpClientException message is "Exception when sending request: <method> <uri>" -

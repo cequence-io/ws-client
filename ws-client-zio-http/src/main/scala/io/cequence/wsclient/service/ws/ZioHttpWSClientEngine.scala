@@ -48,6 +48,7 @@ import zio.{Cause, Chunk, Exit, Runtime, Scope, Unsafe, ZEnvironment, ZIO, ZLaye
 import io.netty.channel.nio.NioIoHandler
 import io.netty.channel.socket.nio.NioSocketChannel
 import io.netty.handler.codec.PrematureChannelClosureException
+import io.netty.handler.ssl.{SslContext, SslProvider}
 import io.netty.channel.{Channel, ChannelFactory, EventLoopGroup, MultiThreadIoEventLoopGroup}
 import io.netty.util.concurrent.{DefaultThreadFactory, ThreadPerTaskExecutor}
 
@@ -1000,6 +1001,13 @@ final class ZioHttpWSClientEngine private[ws] (
 
     for {
       url <- ZIO.fromEither(requestUrl(site, requestContext, endPoint, endPointParam, params))
+      // an https request in a JVM whose TLS cannot start fails here, with the cause named -
+      // zio-http would report it as an empty ClosedChannelException (Netty's channel
+      // initializer fails, its exception only logged). Not on OpenSSL: the JDK's TLS is not used
+      _ <- ZIO.fromEither(
+        (if (ZioHttpWSClientEngine.jdkTls) TlsPreflight.failureFor(url.encode) else None)
+          .toLeft(())
+      )
       requestBody <- body(callerContentType)
     } yield Request(
       method = method,
@@ -1193,6 +1201,11 @@ final class ZioHttpWSClientEngine private[ws] (
 }
 
 object ZioHttpWSClientEngine {
+
+  // zio-http builds its TLS contexts without naming a provider, so Netty takes OpenSSL when
+  // netty-tcnative is on the classpath - then the JDK's TLS (its jdk.tls.* settings, and whether
+  // it can start at all) does not apply
+  private[ws] lazy val jdkTls: Boolean = SslContext.defaultClientProvider() == SslProvider.JDK
 
   private val logger = org.slf4j.LoggerFactory.getLogger("ZioHttpWSClientEngine")
 

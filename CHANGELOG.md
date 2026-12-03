@@ -25,6 +25,24 @@ Use one version for all ws-client artifacts on a classpath (see
   the handshake (`-Djavax.net.debug=ssl:handshake`), zio-http's exception as its cause.
   **Behavior change** only if a site's `recoverErrors` matched `PrematureChannelClosureException`:
   it now sees the `CequenceWSException` - match on its cause.
+- **A JVM whose TLS cannot start: every engine fails an https request at once, naming the
+  cause.** A JVM-wide TLS setting can stop TLS altogether - the hybrid-only
+  `jdk.tls.namedGroups` of [strict post-quantum TLS](README.md#post-quantum-tls-) does on Java
+  11 / 17 / 21 - and the JDK then throws `ExceptionInInitializerError` / `NoClassDefFoundError`,
+  errors Scala and Pekko treat as fatal. Up to 1.3.0 that surfaced badly: `pekko-http` let the
+  error reach Pekko, whose `jvm-exit-on-fatal-error` stopped the JVM; a request on `jdk` (Java
+  21) or a Play stream engine never completed; others reported a closed connection or an empty
+  `ClosedChannelException`. Now the engines check once per JVM (a TLS ClientHello built in
+  memory) and fail an https request, call or stream with a `CequenceWSException` - "TLS cannot
+  start in this JVM", the JDK's reason and the TLS settings set - before opening a connection.
+  On Java 21 creating a TLS engine fails already, and most HTTP libraries create one for any
+  client or connection: there `jdk`, `pekko-http` and the Play engines fail http requests with
+  the same exception, and `sttp` fails at engine creation (`zio-http` still serves http). CI
+  runs every engine in a JVM whose TLS cannot start, on Java 11, 17, 21, 25 and 27.
+- **Play engines: a request that cannot be built fails the returned future** (or stream) - an
+  https request in such a JVM, a `requestContextFn` that throws, a closed engine - instead of
+  throwing at the call, past the caller's `recover`. **Behavior change** for code that caught
+  it at the call.
 
 **Docs**
 

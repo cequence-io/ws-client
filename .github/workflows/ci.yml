@@ -59,6 +59,29 @@ jobs:
       - name: Test (Scala 2.13)
         run: sbt test
 
+  # each engine in a JVM whose TLS cannot start (*BrokenTlsSpec - part of `sbt +test` on 17)
+  # on Java 11 and 21 too: on 21 creating a TLS engine fails already. sbt itself runs on 17
+  broken-tls:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [11, 21]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          # the last one is the default; the other one's home is in JAVA_HOME_<version>_X64
+          java-version: |
+            ${{ matrix.java }}
+            17
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Engines in a JVM whose TLS cannot start (Scala 2.13)
+        run: sbt -Dwsclient.brokenTls.javaHome="$JAVA_HOME_${{ matrix.java }}_X64" 'testOnly *BrokenTlsSpec'
+
   # beyond the tests: the concurrent stream classes under a model checker
   verification:
     runs-on: ubuntu-latest

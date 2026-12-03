@@ -811,7 +811,17 @@ class PekkoHttpWSClientEngine(
     HttpRequest(method = method, uri = uri, headers = headers, entity = finalEntity)
   }
 
-  private def singleRequestWithTimeout(request: HttpRequest): Future[HttpResponse] = {
+  // every request goes out here. In a JVM whose TLS cannot start an https request is never
+  // handed to pekko-http - nor an http one where creating a TLS engine fails already (Java 21):
+  // pekko-http's connection pool creates one for every connection (TLSPlacebo), and the JDK's
+  // fatal error would reach Pekko's jvm-exit-on-fatal-error, which stops the JVM
+  private def singleRequestWithTimeout(request: HttpRequest): Future[HttpResponse] =
+    TlsPreflight.failureForEveryConnection(request.uri.toString, "pekko-http") match {
+      case Some(tlsFailure) => Future.failed(tlsFailure)
+      case None             => sendWithTimeout(request)
+    }
+
+  private def sendWithTimeout(request: HttpRequest): Future[HttpResponse] = {
     val responseFuture = http.singleRequest(request, settings = poolSettings)
 
     timeouts.requestTimeout.map { ms =>
