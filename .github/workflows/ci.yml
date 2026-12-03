@@ -35,6 +35,26 @@ jobs:
       - name: TASTy and class file versions
         run: sbt +tastyCheck +classVersionCheck
 
+  # the newest JDK: every module compiles for each of its Scala versions (Scala 3.2 with
+  # -release:11, project/Scala32OnNewerJdk.scala), and the Scala 2.13 tests pass - among them
+  # the post-quantum hybrid key exchange (X25519MLKEM768, JDK 27+), which every engine must
+  # negotiate; on JDK 17 those tests are skipped
+  newest-jdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 27
+          cache: sbt
+      - uses: sbt/setup-sbt@v1
+      - name: Compile (all Scala versions)
+        run: sbt +Test/compile
+      - name: Test (Scala 2.13)
+        run: sbt test
+
   # beyond the tests: the concurrent stream classes under a model checker
   verification:
     runs-on: ubuntu-latest

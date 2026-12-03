@@ -51,6 +51,52 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
+    "tell by the key exchange probe whether a client offers X25519MLKEM768 (both ways)" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbeWith,
+        setNamedGroups,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      import java.net.URI
+      import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+      import scala.concurrent.Future
+
+      assume(tlsSupportsGroup(X25519MLKEM768), s"this JDK's TLS has no $X25519MLKEM768 (27+)")
+      def get(client: HttpClient)(url: String): Future[Any] =
+        Future(
+          client.send(
+            HttpRequest.newBuilder(URI.create(url)).build(),
+            HttpResponse.BodyHandlers.discarding()
+          )
+        )
+
+      // the JDK's defaults offer the hybrid first
+      keyExchangeProbeWith(X25519MLKEM768)(get(HttpClient.newHttpClient())).verdict shouldBe
+        Right(())
+
+      // a client restricted to the classical groups does not
+      val classical = new javax.net.ssl.SSLParameters()
+      setNamedGroups(classical, Seq("x25519", "secp256r1"))
+      val probe = keyExchangeProbeWith(X25519MLKEM768)(
+        get(HttpClient.newBuilder().sslParameters(classical).build())
+      )
+      probe.noCommonGroup shouldBe true
+      probe.verdict.isLeft shouldBe true
+    }
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (27+)" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(tlsSupportsGroup(X25519MLKEM768), s"this JDK's TLS has no $X25519MLKEM768 (27+)")
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
     "drop only the refused headers java.net.http derives itself (never e.g. Referer)" in {
 
       JdkRestrictedHeaders.isRestricted("Host") shouldBe true

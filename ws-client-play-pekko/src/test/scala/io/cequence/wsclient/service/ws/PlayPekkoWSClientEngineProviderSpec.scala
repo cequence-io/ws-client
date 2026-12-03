@@ -81,6 +81,18 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (27+)" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(tlsSupportsGroup(X25519MLKEM768), s"this JDK's TLS has no $X25519MLKEM768 (27+)")
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
     "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try
@@ -463,6 +475,8 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted an untrusted certificate (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       } finally
         engine.close()
     }
@@ -482,6 +496,8 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted a certificate that does not name the host (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       }
     }
 

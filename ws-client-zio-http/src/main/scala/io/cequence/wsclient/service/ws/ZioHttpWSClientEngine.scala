@@ -47,6 +47,7 @@ import zio.{Cause, Chunk, Exit, Runtime, Scope, Unsafe, ZEnvironment, ZIO, ZLaye
 
 import io.netty.channel.nio.NioIoHandler
 import io.netty.channel.socket.nio.NioSocketChannel
+import io.netty.handler.codec.PrematureChannelClosureException
 import io.netty.channel.{Channel, ChannelFactory, EventLoopGroup, MultiThreadIoEventLoopGroup}
 import io.netty.util.concurrent.{DefaultThreadFactory, ThreadPerTaskExecutor}
 
@@ -866,10 +867,28 @@ final class ZioHttpWSClientEngine private[ws] (
           s"$label: Host name cannot be resolved. ${ThrowableUtil.describe(e)}.",
           e
         )
+      case e: PrematureChannelClosureException => closedBeforeResponse(label, e)
       case e =>
         new CequenceWSException(s"$label: Fatal problem! ${ThrowableUtil.describe(e)}.", e)
     }
   }
+
+  // zio-http fails a request whose connection closed before a response arrived with Netty's
+  // PrematureChannelClosureException alone - also when the TLS handshake failed: zio-http fails
+  // the request on the channel's close, and the handshake's exception reaches only Netty's log
+  // (the pipeline's tail). Name the likely cause, keeping zio-http's exception as the cause
+  private def closedBeforeResponse(
+    label: String,
+    e: PrematureChannelClosureException
+  ): CequenceWSException =
+    new CequenceWSException(
+      s"$label: The connection closed before a response arrived. Over https that is usually a " +
+        "failed TLS handshake (an untrusted certificate, a host name mismatch, or no protocol, " +
+        "cipher or key exchange in common), whose exception zio-http does not pass on: Netty " +
+        "logs it (io.netty.channel.DefaultChannelPipeline, WARN), and " +
+        "-Djavax.net.debug=ssl:handshake shows the handshake.",
+      e
+    )
 
   /////////
   // Aux //
@@ -941,16 +960,24 @@ final class ZioHttpWSClientEngine private[ws] (
 
     effect.timeoutFail(timeoutException(label))(requestTimeout).catchAllCause { cause =>
       ZioCompiler.failureOf(cause) match {
-        case None        => ZIO.refailCause(cause)
-        case Some(error) =>
+        case None          => ZIO.refailCause(cause)
+        case Some(failure) =>
+          // a connection closed before a response (a failed TLS handshake, on zio-http) is
+          // offered to the recovery - and fails the call - with its likely cause named
+          val error = failure match {
+            case e: PrematureChannelClosureException => closedBeforeResponse(label, e)
+            case other                               => other
+          }
           // one evaluation of the recovery's guards; a throw in it is the failure
           ZIO
             .attempt(
               recoverErrors(site)(label).applyOrElse[Throwable, Any](error, NotRecovered)
             )
             .flatMap { recovered =>
-              if (recovered.asInstanceOf[AnyRef] eq NotRecoveredMarker) ZIO.refailCause(cause)
-              else ZIO.succeed(recovered.asInstanceOf[RichResponse])
+              if (recovered.asInstanceOf[AnyRef] ne NotRecoveredMarker)
+                ZIO.succeed(recovered.asInstanceOf[RichResponse])
+              else if (error eq failure) ZIO.refailCause(cause)
+              else ZIO.fail(error)
             }
       }
     }

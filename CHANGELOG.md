@@ -4,6 +4,33 @@ Release notes of ws-client, newest first. **Behavior change** marks what existin
 Use one version for all ws-client artifacts on a classpath (see
 [Compatibility and upgrading](docs/compatibility.md)).
 
+## 1.3.1 (unreleased)
+
+**Security**
+
+- **Post-quantum TLS:** every engine negotiates the hybrid key exchange `X25519MLKEM768`
+  (ML-KEM-768 with X25519) on JDK 27+, which offers it first by default - now a test for each
+  engine, run in CI on JDK 27. ws-client never sets the key exchange groups, so the JDK decides;
+  on older JDKs the key exchange stays classical. See
+  [Post-quantum TLS](docs/compatibility.md#post-quantum-tls).
+
+**Fixes**
+
+- **`zio-http`: a failed TLS handshake says so.** zio-http fails a request whose connection
+  closed before a response with Netty's `PrematureChannelClosureException` alone ("... likely
+  caused due to a client connection misconfiguration") - also when the TLS handshake failed
+  (an untrusted certificate, a host name mismatch, no protocol, cipher or key exchange in
+  common): it does not pass on the handshake's own exception. The engine now fails such a
+  request, call or stream with a `CequenceWSException` naming the likely cause and how to see
+  the handshake (`-Djavax.net.debug=ssl:handshake`), zio-http's exception as its cause.
+  **Behavior change** only if a site's `recoverErrors` matched `PrematureChannelClosureException`:
+  it now sees the `CequenceWSException` - match on its cause.
+
+**Build**
+
+- The build runs on JDK 27: Scala 3.2.2 (the 3.2-line modules) cannot read JDK 27's class files
+  and compiles with `-release:11` there; on JDK 17, where releases are built, nothing changes.
+
 ## 1.3.0 (2026-12-02) - native calls
 
 **New**

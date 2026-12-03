@@ -197,7 +197,14 @@ testkit and verification modules):
      drop it: zio-http's own default (`ClientSSLConfig.Default`) is Netty's INSECURE trust
      manager (no certificate chain, no host name verification). Caller-owned clients
      (`apply(client)` / `layer()`) bring their own `.ssl`. The spec covers both (untrusted cert
-     rejected; trusted cert negotiates TLS 1.3 / 1.2).
+     rejected; trusted cert negotiates TLS 1.3 / 1.2). A failed handshake reaches the engine as
+     Netty's `PrematureChannelClosureException` only (zio-http fails the request on the
+     channel's close; Netty merely logs the SSL exception at the pipeline's tail): since 1.3.1
+     `closedBeforeResponse` turns it into a `CequenceWSException` naming the likely TLS cause,
+     on the request / call path (before the site's recovery) and the stream path alike.
+     Address order: zio-http's Happy Eyeballs tries IPv6 first, the JDK-based engines IPv4 -
+     a host whose IPv4 and IPv6 servers differ (e.g. in post-quantum support) can negotiate
+     differently on zio-http.
    - All four use `StringBackedResponse` / `SimpleRichResponse` from core (no streaming source
      on responses) and the shared `EngineSupport` scaffolding (core, `private[wsclient]`).
 
@@ -423,8 +430,24 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
 - CI: `.github/workflows/ci.yml` runs `sbt +scalafmtCheckAll scalafmtSbtCheck` (with `+` since
   1.3.0: a `scala-3` source directory is checked only under Scala 3), `sbt +test`,
   `sbt +mimaReportBinaryIssues` (against 1.3.0, see `project/ReleaseChecks.scala`) and
-  `sbt +tastyCheck +classVersionCheck`. CI runs on Java 17 only: nothing but
-  `classVersionCheck` catches a class Java 11 cannot load
+  `sbt +tastyCheck +classVersionCheck` on Java 17 (releases are built on 17 too): nothing but
+  `classVersionCheck` catches a class Java 11 cannot load. A second job (`newest-jdk`, since
+  1.3.1) runs `sbt +Test/compile` and `sbt test` (Scala 2.13) on the newest JDK, 27 - there the
+  3.2-line modules compile with `-release:11` (`project/Scala32OnNewerJdk.scala`: Scala 3.2.2
+  cannot read the class files of JDK 27's own library; on JDK 17 the flag is not added, so
+  release artifacts are unchanged)
+- Post-quantum TLS (since 1.3.1): every engine spec has "negotiate the post-quantum hybrid key
+  exchange (X25519MLKEM768)" - `TestServers.keyExchangeProbe` sends one GET to a TLS 1.3
+  server that accepts only that group, with a never-trusted self-signed certificate; the
+  verdict is the server picking its certificate, which the JDK does only once it agreed on a
+  group (an alert from the client is not reliable - it may close before the server reads it).
+  The jdk spec's control checks the probe both ways (a default `java.net.http` client passes, one
+  restricted to `x25519, secp256r1` gets "No common named group"). Skipped on a JDK without the
+  group (before 27). The TLS test servers' key manager wraps the JDK's: it must forward the
+  `SSLEngine` twins too (`chooseEngineServerAlias` - `HttpsServer` runs an SSLEngine;
+  `X509ExtendedKeyManager`'s default returns null, i.e. no certificate). `TlsAttempt` counts
+  the server's certificate picks, and every "reject" test asserts at least one - so a
+  server-side handshake failure cannot pass as the client rejecting the certificate
 - The forked test JVMs of core, core-akka and core-pekko run in `target/`: TestNG (the Reactive
   Streams TCK suites) writes report files into the working directory
 

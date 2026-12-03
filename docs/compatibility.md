@@ -118,6 +118,41 @@ own dependencies need it - build theirs with Scala 3.3 LTS, as does `zio-http` (
 - The `log` service adapter (`LogServiceAdapter`) needs Java 11+. 1.2.0 needed Java 17 for it
   by mistake (`UnsupportedClassVersionError` on Java 11) - use 1.2.1.
 
+## Post-quantum TLS
+
+ws-client has no TLS stack of its own: every engine (the Play engines' shaded AsyncHttpClient
+and zio-http on Netty, pekko-http, `java.net.http` for jdk / sttp) uses the JDK's TLS, and none
+sets the key exchange groups. So the JDK decides:
+
+- **JDK 27+** offers the post-quantum hybrid key exchange **`X25519MLKEM768`** (ML-KEM-768 with
+  X25519, [JEP 527](https://openjdk.org/jeps/527)) first, by default, on TLS 1.3 - and every
+  engine negotiates it with a server that supports it (tested for each engine since 1.3.1,
+  against a server that accepts nothing else). That protects recorded traffic against later
+  decryption by a quantum computer. A server without it gets a classical group from the same
+  list - nothing fails.
+- **Older JDKs** offer only classical groups (X25519, P-256, ...), unless your JDK vendor
+  backported the hybrid.
+- Setting **`jdk.tls.namedGroups`** replaces the JDK's list: keep `X25519MLKEM768` in it, first.
+  `-Djdk.tls.namedGroups=X25519MLKEM768` alone makes the hybrid mandatory: a server without it
+  then fails the handshake (on `zio-http` a `CequenceWSException` saying the connection closed
+  before a response, likely a failed TLS handshake - zio-http does not pass on the TLS
+  exception itself; `-Djavax.net.debug=ssl:handshake` shows it).
+- **TLS 1.2** has no hybrid. Where every server you call speaks TLS 1.3,
+  `-Djdk.tls.client.protocols=TLSv1.3` rules out a fallback to it.
+
+Support is a property of each server, not of a host name: one name can lead to servers with
+different TLS stacks - for instance an API whose IPv4 address negotiated the hybrid while its
+IPv6 addresses did not. Which address an engine connects to first differs: `zio-http` tries
+IPv6 first (Happy Eyeballs), the other engines take the JDK's order, IPv4 first unless
+`-Djava.net.preferIPv6Addresses=true`. So two engines can agree on different groups with the
+same host.
+
+The setting covers the JDK's TLS only: another library in the same JVM with a TLS stack of its
+own (e.g. a gRPC client on BoringSSL) follows its own defaults - some read `jdk.tls.namedGroups`.
+
+Server certificates (RSA / ECDSA today) are checked against the JVM's trust store - moving
+them to post-quantum signatures is up to the servers and their CAs.
+
 ## Binary compatibility
 
 Releases are checked against the previous one with MiMa. The one known exception in 1.2.0:
