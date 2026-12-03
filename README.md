@@ -52,6 +52,8 @@ A stream consumed in its engine's own library is that engine's own stream - noth
 
 The currently supported Scala versions are **2.12, 2.13** and **3** for the core and the Akka-based modules, and **2.13** and **3** for the Pekko-based modules (per module: [Compatibility and upgrading](docs/compatibility.md#scala-versions)).
 
+**Java:** every module needs **Java 11** or newer (no Java 8). **Post-quantum encryption** needs **Java 27** or newer - see [Post-quantum TLS](#post-quantum-tls-).
+
 To install the library, add the following dependency to your *build.sbt*
 
 ```
@@ -126,6 +128,38 @@ The same engine serves any number of sites - pass another `SiteBinding`. See [Si
 - **Upgrading from ≤ 0.8.1:** `ws-client-play` / `ws-client-play-stream` were renamed to `ws-client-play-akka` / `ws-client-play-akka-stream` - exclude the old artifacts.
 
 Details for each: [Compatibility and upgrading](docs/compatibility.md). What changed in which version, behavior changes included: [CHANGELOG.md](CHANGELOG.md).
+
+## Post-quantum TLS 🔒
+
+**On Java 27+ every engine encrypts with a post-quantum key exchange - no ws-client setting needed.** All engines use the JDK's TLS, and JDK 27 offers the hybrid key exchange `X25519MLKEM768` (ML-KEM-768 combined with X25519, [JEP 527](https://openjdk.org/jeps/527)) first, by default; every engine negotiates it with a server that supports it (tested for each engine since 1.3.1). That protects recorded traffic against decryption by a future quantum computer ("harvest now, decrypt later"). On Java 11-26 the key exchange is classical (X25519, P-256, ...).
+
+**By default the JDK falls back to weaker encryption** when a server lacks the stronger one: a classical key exchange for a server without the hybrid, TLS 1.2 (which has no hybrid) for a server without TLS 1.3. To **refuse every fallback**, start the JVM with:
+
+```
+-Djdk.tls.namedGroups=X25519MLKEM768,SecP256r1MLKEM768,SecP384r1MLKEM1024   # hybrid key exchanges only
+-Djdk.tls.client.protocols=TLSv1.3                                          # no TLS 1.2
+```
+
+AES-128 stays allowed by that - the Netty-based engines (`zio-http`, the Play engines) even offer it first. It is not considered broken by quantum computers, but if you need **AES-256 only** (as CNSA 2.0 requires), disable it in a security properties file - `-Djava.security.properties=strict-tls.security`:
+
+```
+# strict-tls.security - REPLACES jdk.tls.disabledAlgorithms: copy your JDK's value from
+# conf/security/java.security (JDK 27's below) and add TLS_AES_128_GCM_SHA256
+jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
+    MD5withRSA, DH keySize < 1024, EC keySize < 224, 3DES_EDE_CBC, anon, NULL, \
+    ECDH, TLS_RSA_*, rsa_pkcs1_sha1 usage HandshakeSignature, \
+    ecdsa_sha1 usage HandshakeSignature, dsa_sha1 usage HandshakeSignature, \
+    TLS_AES_128_GCM_SHA256
+```
+
+Not `-Djdk.tls.client.cipherSuites`: `zio-http` and the Play engines set their own cipher list and ignore it. Each of these settings was checked on all eight engines (JDK 27), and the strict set against real APIs.
+
+- **Set them when the JVM starts** - on the command line, in `JAVA_TOOL_OPTIONS`, or as sbt `javaOptions` with `fork := true`: the JDK reads them once.
+- **Servers without the hybrid then fail the handshake** - in December 2026 for instance AWS Bedrock's runtime endpoints and Azure OpenAI. Check the servers you call first.
+- **They apply to the whole JVM** - every other TLS client in it (database drivers, cloud SDKs) too. A library with a TLS stack of its own (e.g. a gRPC client on BoringSSL) is not covered.
+- **Certificates** are still signed classically (RSA / ECDSA) by the servers' CAs - post-quantum certificates are up to them; nothing to configure on the client.
+
+More: [Post-quantum TLS](docs/compatibility.md#post-quantum-tls) in Compatibility and upgrading.
 
 ## Security: dependencies and vulnerability scan 🔐
 
@@ -260,7 +294,7 @@ each layer does not say is listed in [Verification](docs/verification.md#not-cov
 | [Calls](docs/calls.md) | `AsyncCall` (since 1.3.0): a request as a lazy, backend-neutral value - run as a `Future` or natively as a ZIO effect (interruption aborts the request on `zio-http`); operators, timeouts, `traverse`, bridges |
 | [Streaming](docs/streaming.md) | The stream types at a glance; `AsyncStream` semantics, operators and interop with Akka, Pekko, fs2 and ZIO; downloads; `Source`- and `Flow.Publisher`-typed streams |
 | [Architecture](docs/architecture.md) | Layers, modules and their dependencies, the trait hierarchy, design rules, service adapters |
-| [Compatibility and upgrading](docs/compatibility.md) | Akka vs Pekko, one version for all artifacts, the 1.0.0 artifact rename, logging, Scala and Java versions |
+| [Compatibility and upgrading](docs/compatibility.md) | Akka vs Pekko, one version for all artifacts, the 1.0.0 artifact rename, logging, Scala and Java versions, post-quantum TLS |
 | [Dependencies and vulnerabilities](docs/dependencies.md) | Every module's dependencies per Scala version, bundled libraries included; the daily vulnerability scan and the accepted advisories |
 | [Verification](docs/verification.md) | Small-scope specs, model checks, TLA+ specs and Lean proofs - what they cover and what not |
 | [Changelog](CHANGELOG.md) | Release notes per version, with behavior changes and upgrade notes |

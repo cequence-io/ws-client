@@ -26,6 +26,14 @@ Use one version for all ws-client artifacts on a classpath (see
   **Behavior change** only if a site's `recoverErrors` matched `PrematureChannelClosureException`:
   it now sees the `CequenceWSException` - match on its cause.
 
+**Docs**
+
+- **README: Java versions and post-quantum TLS.** Java 11+ for every module, Java 27+ for the
+  post-quantum key exchange; how to refuse a fallback to weaker TLS (hybrid key exchange only,
+  TLS 1.3 only, AES-256 only) - which JVM settings every engine honors (checked on all eight:
+  `jdk.tls.client.cipherSuites` is ignored by `zio-http` and the Play engines, the
+  `jdk.tls.disabledAlgorithms` security property is not).
+
 **Build**
 
 - The build runs on JDK 27: Scala 3.2.2 (the 3.2-line modules) cannot read JDK 27's class files

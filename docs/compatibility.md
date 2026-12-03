@@ -108,8 +108,17 @@ own dependencies need it - build theirs with Scala 3.3 LTS, as does `zio-http` (
 
 ## Java versions
 
+Every module needs **Java 11+** (no Java 8): ws-client's own classes target Java 11 (a release
+check fails on any newer class file), and so do the dependencies' - with one exception the
+engines never load (below). CI runs the tests on Java 17 and, since 1.3.1, on the newest JDK
+(27); the Scala 2.13 suite was also run on Java 11 for 1.3.1. Post-quantum TLS needs Java 27+
+([below](#post-quantum-tls)).
+
 - `ws-client-jdk` - and `ws-client-sttp` on its default backend - run on `java.net.http`, which
   needs JDK 11+.
+- `ws-client-zio-http` runs on Java 11, but on Scala 2.13 and 3 its dependency tree holds
+  `zio-json` 1.0.0 (via zio-http's `zio-schema-json`), compiled for Java 17: the engine never
+  loads it, your own code using zio-json or zio-http's schema codecs needs Java 17.
 - `ws-client-play-akka` / `ws-client-play-akka-stream` need Java 11+: on Scala 2.13 since
   1.2.0 (Play WS 2.2.18), on Scala 2.12 and Scala 3 since 1.3.0 - they now use Play WS
   2.2.18's bundled AsyncHttpClient and Netty (whose class files need Java 11) in place of the
@@ -139,6 +148,24 @@ sets the key exchange groups. So the JDK decides:
   exception itself; `-Djavax.net.debug=ssl:handshake` shows it).
 - **TLS 1.2** has no hybrid. Where every server you call speaks TLS 1.3,
   `-Djdk.tls.client.protocols=TLSv1.3` rules out a fallback to it.
+
+**No fallback (strict).** What each JVM-wide setting does on the eight engines, checked on JDK 27
+against servers offering only a classical group, only TLS 1.2, or only AES-128 (since 1.3.1):
+
+| Setting | jdk, sttp, pekko-http | zio-http, the four Play engines |
+|---|---|---|
+| `-Djdk.tls.namedGroups=X25519MLKEM768,SecP256r1MLKEM768,SecP384r1MLKEM1024` | refuses a classical key exchange (and so TLS 1.2) | the same |
+| `-Djdk.tls.client.protocols=TLSv1.3` | refuses TLS 1.2 | the same |
+| `-Djdk.tls.client.cipherSuites=TLS_AES_256_GCM_SHA384,TLS_CHACHA20_POLY1305_SHA256` | refuses AES-128 | **ignored** - Netty sets its own list (AES-128 first) |
+| `TLSv1.2` / `TLS_AES_128_GCM_SHA256` added to the security property `jdk.tls.disabledAlgorithms` | refuses TLS 1.2 / AES-128 | the same |
+
+So the strict set is the first two, plus - for AES-256 only - `TLS_AES_128_GCM_SHA256` in
+`jdk.tls.disabledAlgorithms`, through a file passed with `-Djava.security.properties=...` (it
+replaces the property: copy the JDK's value from `conf/security/java.security` and add to it;
+example in the [README](../README.md#post-quantum-tls-)). Against real APIs the strict set
+kept OpenAI, Anthropic, Gemini and Bedrock's `bedrock-mantle` endpoint working and refused
+Bedrock's runtime endpoint, which had no hybrid (2026-12-03). The JDK reads all of these once,
+at start.
 
 Support is a property of each server, not of a host name: one name can lead to servers with
 different TLS stacks - for instance an API whose IPv4 address negotiated the hybrid while its
