@@ -9,7 +9,11 @@ import io.cequence.wsclient.service.spi.{
 }
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.stream.scaladsl.Sink
-import io.cequence.wsclient.testkit.{AsyncStreamContract, LatchedSubscriber}
+import io.cequence.wsclient.testkit.{
+  AsyncStreamContract,
+  LatchedSubscriber,
+  UnbuildableRequestContract
+}
 import io.cequence.wsclient.testkit.TestServers.{
   asyncStreamContract,
   CookieIsolation,
@@ -47,6 +51,21 @@ class PlayPekkoStreamWSClientEngineProviderSpec extends AnyWordSpec with Matcher
     ": OPENROUTER PROCESSING\n\n: OPENROUTER PROCESSING\n\ndata: {\"i\":1}\n\n: OPENROUTER PROCESSING\n\ndata: {\"i\":2}\n\ndata: [DONE]\n\n"
 
   s"$expectedEngineId provider" should {
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
 
     "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
@@ -427,6 +446,13 @@ class PlayPekkoStreamWSClientEngineProviderSpec extends AnyWordSpec with Matcher
       try
         io.cequence.wsclient.testkit.TestServers.headerOverrides(engine) shouldBe
           (Seq("application/x-www-form-urlencoded") -> Seq("identity"))
+      finally engine.close()
+    }
+
+    "fail a request it cannot build with that failure itself, the URL never in it" in {
+      val engine =
+        StreamedEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try UnbuildableRequestContract.problems(engine) shouldBe empty
       finally engine.close()
     }
 

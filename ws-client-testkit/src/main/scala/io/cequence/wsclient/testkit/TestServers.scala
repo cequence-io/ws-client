@@ -17,15 +17,27 @@ import io.cequence.wsclient.stream.AsyncCall
 import play.api.libs.json.{JsValue, Json}
 
 import java.io.File
-import java.net.{InetSocketAddress, ServerSocket, URL, URLClassLoader, URLDecoder}
+import java.net.{InetSocketAddress, ServerSocket, Socket, URL, URLClassLoader, URLDecoder}
 import java.nio.file.Files
-import java.security.KeyStore
+import java.security.{KeyStore, Principal, PrivateKey}
+import java.security.cert.X509Certificate
 import java.util.concurrent.{Executors, ThreadFactory, TimeoutException}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import javax.net.ssl.{KeyManagerFactory, SSLContext}
+import javax.net.ssl.{
+  KeyManager,
+  KeyManagerFactory,
+  SSLContext,
+  SSLEngine,
+  SSLParameters,
+  SSLServerSocket,
+  SSLSocket,
+  TrustManager,
+  X509ExtendedKeyManager
+}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
+import scala.util.control.NonFatal
 
 /**
  * Embedded servers and TLS fixtures for the engine specs (test-only module, never published).
@@ -247,14 +259,20 @@ object TestServers {
     contexts: (String, HttpExchange => Unit)*
   )(
     test: Int => T
+  ): T = tlsServer(keyStore, protocols, () => ())(contexts)(test)
+
+  // `onPick` runs whenever the server picks its certificate - in TLS 1.3 only once the
+  // handshake got that far (a protocol, a cipher and a key exchange agreed)
+  private def tlsServer[T](
+    keyStore: TestKeyStore,
+    protocols: Seq[String],
+    onPick: () => Unit
+  )(
+    contexts: Seq[(String, HttpExchange => Unit)]
+  )(
+    test: Int => T
   ): T = {
-    val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm)
-    keyManagers.init(
-      KeyStore.getInstance(keyStore.file, keyStore.password.toCharArray),
-      keyStore.password.toCharArray
-    )
-    val sslContext = SSLContext.getInstance("TLS")
-    sslContext.init(keyManagers.getKeyManagers, null, null)
+    val sslContext = tlsServerContext(keyStore, onPick)
 
     val server = HttpsServer.create(new InetSocketAddress(0), 0)
     server.setHttpsConfigurator(new HttpsConfigurator(sslContext) {
@@ -338,9 +356,18 @@ object TestServers {
       finally engine.close()
     }
 
+  /**
+   * @param served
+   *   how many requests reached the server
+   * @param certificatePicks
+   *   how often the server picked its certificate to present: a client-side rejection (an
+   *   untrusted certificate, a host name mismatch) needs at least one - with none the
+   *   handshake failed before the client saw a certificate
+   */
   final case class TlsAttempt(
     result: Either[Throwable, String],
-    served: Int
+    served: Int,
+    certificatePicks: Int
   )
 
   /**
@@ -364,7 +391,10 @@ object TestServers {
       tlsProtocol(exchange)
     }
 
-    withTlsServer(keyStore, serverProtocols)("/" -> countingTlsProtocol) { port =>
+    val picks = new AtomicInteger(0)
+    tlsServer(keyStore, serverProtocols, () => { picks.incrementAndGet(); () })(
+      Seq("/" -> countingTlsProtocol)
+    ) { port =>
       val request = engine
         .execGETRich(SiteBinding(s"https://$host:$port"), "tls")
         .map(engine.getResponseOrError)
@@ -374,7 +404,7 @@ object TestServers {
         .get
         .map(response => (response.json \ "protocol").as[String])
         .toEither
-      TlsAttempt(result, served.get)
+      TlsAttempt(result, served.get, picks.get)
     }
   }
 
@@ -391,6 +421,219 @@ object TestServers {
     implicit ec: ExecutionContext
   ): String =
     tlsAttempt(engine, keyStore, serverProtocols).result.fold(throw _, identity)
+
+  // a server-side SSLContext presenting the certificate in `keyStore`; `onPick` runs whenever
+  // the server picks it for a handshake
+  private def tlsServerContext(
+    keyStore: TestKeyStore,
+    onPick: () => Unit = () => ()
+  ): SSLContext = {
+    val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm)
+    keyManagers.init(
+      KeyStore.getInstance(keyStore.file, keyStore.password.toCharArray),
+      keyStore.password.toCharArray
+    )
+    val delegate = keyManagers.getKeyManagers.collectFirst { case m: X509ExtendedKeyManager =>
+      m
+    }.get
+    val picking: KeyManager = new X509ExtendedKeyManager {
+      override def getClientAliases(
+        keyType: String,
+        issuers: Array[Principal]
+      ): Array[String] = delegate.getClientAliases(keyType, issuers)
+      override def chooseClientAlias(
+        keyType: Array[String],
+        issuers: Array[Principal],
+        socket: Socket
+      ): String = delegate.chooseClientAlias(keyType, issuers, socket)
+      override def getServerAliases(
+        keyType: String,
+        issuers: Array[Principal]
+      ): Array[String] = delegate.getServerAliases(keyType, issuers)
+      override def chooseServerAlias(
+        keyType: String,
+        issuers: Array[Principal],
+        socket: Socket
+      ): String = {
+        onPick()
+        delegate.chooseServerAlias(keyType, issuers, socket)
+      }
+      // the SSLEngine twins (HttpsServer runs an SSLEngine): X509ExtendedKeyManager's defaults
+      // return null - no certificate, so every handshake would fail on the server
+      override def chooseEngineClientAlias(
+        keyType: Array[String],
+        issuers: Array[Principal],
+        engine: SSLEngine
+      ): String = delegate.chooseEngineClientAlias(keyType, issuers, engine)
+      override def chooseEngineServerAlias(
+        keyType: String,
+        issuers: Array[Principal],
+        engine: SSLEngine
+      ): String = {
+        onPick()
+        delegate.chooseEngineServerAlias(keyType, issuers, engine)
+      }
+      override def getCertificateChain(alias: String): Array[X509Certificate] =
+        delegate.getCertificateChain(alias)
+      override def getPrivateKey(alias: String): PrivateKey = delegate.getPrivateKey(alias)
+    }
+    val sslContext = SSLContext.getInstance("TLS")
+    sslContext.init(Array(picking), null, null)
+    sslContext
+  }
+
+  /**
+   * The hybrid post-quantum TLS 1.3 key exchange: ML-KEM-768 combined with X25519. JDK 27 and
+   * JDK 25 from 25.0.5 (the JEP 527 backport) implement it and offer it first by default.
+   */
+  val X25519MLKEM768 = "X25519MLKEM768"
+
+  /**
+   * Whether this JVM's TLS implements the key exchange `group` (e.g. [[X25519MLKEM768]]). Read
+   * from a throwaway `SSLContext`, never `SSLContext.getDefault`, which would initialize the
+   * JVM-wide default context.
+   */
+  def tlsSupportsGroup(group: String): Boolean =
+    Try {
+      val context = SSLContext.getInstance("TLS")
+      context.init(null, Array.empty[TrustManager], null)
+      val groups = classOf[SSLParameters]
+        .getMethod("getNamedGroups")
+        .invoke(context.getSupportedSSLParameters)
+        .asInstanceOf[Array[String]]
+      groups != null && groups.contains(group)
+    }.getOrElse(false)
+
+  /**
+   * Restricts `parameters` to the key exchange `groups`. `SSLParameters.setNamedGroups` is a
+   * JDK 20 API and the build compiles on JDK 17, so it is called by reflection; fails on an
+   * older JDK.
+   */
+  def setNamedGroups(
+    parameters: SSLParameters,
+    groups: Seq[String]
+  ): Unit = {
+    classOf[SSLParameters]
+      .getMethod("setNamedGroups", classOf[Array[String]])
+      .invoke(parameters, groups.toArray.asInstanceOf[AnyRef])
+    ()
+  }
+
+  private val HandshakeCompleted = "handshake completed"
+
+  /**
+   * What a GET to a TLS 1.3 server that accepts ONLY the key exchange `group` came to:
+   * `client` is the request's outcome, `server` how each handshake the server saw ended, and
+   * `certificatePicks` how often the server picked its certificate. The JDK's server picks it
+   * only once it agreed on a key exchange group with the client - never when they have none in
+   * common (checked by the probe's control in the jdk engine spec). The certificate is
+   * self-signed and never trusted: a client must not complete the handshake.
+   */
+  final case class KeyExchangeProbe(
+    group: String,
+    client: Either[Throwable, Any],
+    server: Seq[String],
+    certificatePicks: Int
+  ) {
+
+    /** The server found no group in common: the client did not offer `group`. */
+    def noCommonGroup: Boolean = server.exists(_.contains("No common named group"))
+
+    /** The handshake completed: the client accepted an UNTRUSTED certificate. */
+    def handshakeCompleted: Boolean = server.contains(HandshakeCompleted)
+
+    /** The server got past the key exchange - in `group`, the only one it accepts. */
+    def groupAgreed: Boolean = certificatePicks > 0 && !noCommonGroup
+
+    /**
+     * Right when the client and the server agreed on `group` (and the client did not accept
+     * the untrusted certificate); Left: what happened instead.
+     */
+    def verdict: Either[String, Unit] =
+      if (noCommonGroup)
+        Left(s"the client did not offer $group - server: ${server.mkString("; ")}")
+      else if (handshakeCompleted) Left("the client accepted an untrusted certificate")
+      else if (groupAgreed) Right(())
+      else Left(s"undecided - client: $client, server: ${server.mkString("; ")}")
+  }
+
+  /**
+   * One GET through `engine` to a TLS 1.3 server that accepts only the key exchange `group` -
+   * by default the post-quantum hybrid [[X25519MLKEM768]]; `verdict` is Right when the engine
+   * negotiated it. Needs a JDK whose TLS implements `group` ([[tlsSupportsGroup]]).
+   */
+  def keyExchangeProbe(
+    engine: WSClientEngine,
+    group: String = X25519MLKEM768
+  )(
+    implicit ec: ExecutionContext
+  ): KeyExchangeProbe =
+    keyExchangeProbeWith(group)(url =>
+      engine.execGETRich(SiteBinding(url), "tls").map(engine.getResponseOrError)
+    )
+
+  /** [[keyExchangeProbe]] for any client: `get` sends one GET to the given URL. */
+  def keyExchangeProbeWith(
+    group: String
+  )(
+    get: String => Future[Any]
+  ): KeyExchangeProbe = {
+    val picks = new AtomicInteger(0)
+    val serverSocket = tlsServerContext(
+      selfSignedKeyStore(),
+      () => { picks.incrementAndGet(); () }
+    ).getServerSocketFactory.createServerSocket(0).asInstanceOf[SSLServerSocket]
+    val parameters = serverSocket.getSSLParameters
+    parameters.setProtocols(Array("TLSv1.3"))
+    setNamedGroups(parameters, Seq(group))
+    serverSocket.setSSLParameters(parameters)
+
+    val accepted = new AtomicInteger(0)
+    val outcomes = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val acceptor = new Thread(new Runnable {
+      override def run(): Unit =
+        try
+          while (true) {
+            val socket = serverSocket.accept().asInstanceOf[SSLSocket]
+            accepted.incrementAndGet()
+            try {
+              socket.setSoTimeout(30000)
+              socket.startHandshake()
+              outcomes.add(HandshakeCompleted)
+              val out = socket.getOutputStream
+              out.write(
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(
+                  "US-ASCII"
+                )
+              )
+              out.flush()
+            } catch {
+              case NonFatal(e) => outcomes.add(s"${e.getClass.getSimpleName}: ${e.getMessage}")
+            } finally socket.close()
+          }
+        catch { case _: java.io.IOException => () } // the server socket was closed
+    })
+    acceptor.setDaemon(true)
+    acceptor.start()
+
+    try {
+      val client = Await
+        .ready(get(s"https://localhost:${serverSocket.getLocalPort}"), 30.seconds)
+        .value
+        .get
+        .toEither
+      // the server records how a handshake ended once the client is done with it: wait for
+      // every accepted connection
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      while (
+        (accepted.get == 0 || outcomes.size < accepted.get) && System.nanoTime() < deadline
+      ) Thread.sleep(10)
+      KeyExchangeProbe(group, client, outcomes.toArray(Array.empty[String]).toList, picks.get)
+    } finally {
+      serverSocket.close()
+      acceptor.join(5000)
+    }
+  }
 
   /**
    * What the requests of the [[cookieIsolation]] scenario carried in their `Cookie` header (""

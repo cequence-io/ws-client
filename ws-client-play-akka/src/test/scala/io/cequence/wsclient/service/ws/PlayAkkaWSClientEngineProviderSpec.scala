@@ -15,6 +15,7 @@ import io.cequence.wsclient.service.spi.{
   TransportSettings,
   WSClientEngineRegistry
 }
+import io.cequence.wsclient.testkit.UnbuildableRequestContract
 import io.cequence.wsclient.testkit.TestServers.{
   CookieIsolation,
   cookieIsolation,
@@ -92,6 +93,21 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
     withAhcProperty(AhcEnabledProtocolsKey, value)(body)
 
   s"$expectedEngineId provider" should {
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
 
     "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
@@ -475,6 +491,8 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted an untrusted certificate (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       } finally
         engine.close()
     }
@@ -494,6 +512,8 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted a certificate that does not name the host (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       }
     }
 
@@ -690,6 +710,12 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
         all(systemThreads.map(_.isDaemon).toSeq) shouldBe true
       } finally
         engine.close()
+    }
+
+    "fail a request it cannot build with that failure itself, the URL never in it" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try UnbuildableRequestContract.problems(engine) shouldBe empty
+      finally engine.close()
     }
 
     "refuse to create a client after close() (close/first-use ordering)" in {

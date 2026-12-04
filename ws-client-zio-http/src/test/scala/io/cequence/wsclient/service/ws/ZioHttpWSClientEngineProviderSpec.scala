@@ -31,6 +31,8 @@ import io.cequence.wsclient.testkit.TestServers.{
   selfSignedKeyStore,
   sse,
   tlsAttempt,
+  tlsProtocol,
+  withTlsServer,
   withDumbProxy,
   withEchoServer,
   withServer,
@@ -92,6 +94,21 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
   }
 
   s"$expectedEngineId provider" should {
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
 
     "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
@@ -509,19 +526,45 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
     "reject a server certificate the JVM does not trust" in {
       // zio-http's own client default (ClientSSLConfig.Default) is Netty's INSECURE trust
       // manager, which accepts any certificate - the engine must verify the chain instead: the
-      // handshake fails (zio-http reports it as a premature channel closure, without the JSSE's
-      // SSLException) and the request never reaches the server
+      // handshake fails and the request never reaches the server. zio-http reports the failure
+      // as a premature channel closure only (without the JSSE's SSLException): the engine names
+      // the likely cause - a failed TLS handshake - on the request and the stream path alike
       val engine = newEngine()
       try {
         val attempt = tlsAttempt(engine, keyStore, Seq("TLSv1.3", "TLSv1.2"))
         attempt.result match {
-          case Left(failure) => failure should not be a[CequenceWSTimeoutException]
+          case Left(failure) =>
+            failure shouldBe a[CequenceWSException]
+            failure should not be a[CequenceWSTimeoutException]
+            failure.getMessage should include("failed TLS handshake")
+            failure.getCause shouldBe a[
+              io.netty.handler.codec.PrematureChannelClosureException
+            ]
           case Right(protocol) =>
             fail(s"accepted an untrusted certificate (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       } finally
         engine.close()
+
+      val streamed =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        withTlsServer(keyStore, Seq("TLSv1.3"))("/" -> tlsProtocol) { port =>
+          val stream = streamed.execRawAsyncStream(
+            SiteBinding(s"https://localhost:$port"),
+            "tls",
+            "GET"
+          )
+          val failure = Await.ready(stream.runToSeq, 30.seconds).value.get.failed.get
+          failure shouldBe a[CequenceWSException]
+          failure should not be a[CequenceWSTimeoutException]
+          failure.getMessage should include("failed TLS handshake")
+        }
+      finally
+        streamed.close()
     }
 
     "reject a trusted certificate that does not name the host" in {
@@ -539,6 +582,8 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted a certificate that does not name the host (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       }
     }
 

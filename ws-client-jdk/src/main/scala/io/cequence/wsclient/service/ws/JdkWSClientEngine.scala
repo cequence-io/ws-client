@@ -85,7 +85,12 @@ final class JdkWSClientEngine private[ws] (
       case HttpVersion.Http11 => builder.version(HttpClient.Version.HTTP_1_1)
       case HttpVersion.Http2  => builder.version(HttpClient.Version.HTTP_2)
     }
-    builder.build()
+    // on Java 21+ building the client initializes TLS: a JVM whose TLS cannot start fails it
+    // with a LinkageError - fatal to Scala, so it would escape the caller's future
+    try builder.build()
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("create the HTTP client", e)
+    }
   }
 
   // java.net.http has no defaults of its own - without the per-field resolution a
@@ -430,73 +435,84 @@ final class JdkWSClientEngine private[ws] (
   ): java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer] =
     // deferred: the request fires only when the first subscriber arrives (cold publisher),
     // mirroring the blueprint laziness of the Source-typed engines
-    new DeferredPublisher(() => {
-      val builder = requestBuilder(
-        site,
-        endPoint,
-        endPointParam,
-        params,
-        extraHeaders,
-        defaultContentType = if (bodyParams.nonEmpty) Some("application/json") else None
-      )
+    // a LinkageError as on the Future path (execRequest): the publisher reports exceptions only
+    new DeferredPublisher(() =>
+      withoutLinkageError {
+        val builder = requestBuilder(
+          site,
+          endPoint,
+          endPointParam,
+          params,
+          extraHeaders,
+          defaultContentType = if (bodyParams.nonEmpty) Some("application/json") else None
+        )
 
-      val request =
-        if (bodyParams.nonEmpty)
-          builder.method(
-            method,
-            BodyPublishers.ofString(renderJsonBody(toJsBodyObject(bodyParams)))
-          )
-        else
-          builder.method(method, BodyPublishers.noBody())
+        val request =
+          if (bodyParams.nonEmpty)
+            builder.method(
+              method,
+              BodyPublishers.ofString(renderJsonBody(toJsBodyObject(bodyParams)))
+            )
+          else
+            builder.method(method, BodyPublishers.noBody())
 
-      type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
-      val label = serviceAndEndpoint(site, Some(endPoint))
+        type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
+        val label = serviceAndEndpoint(site, Some(endPoint))
 
-      // never expose an error page as stream data: a non-2xx status fails the stream with a
-      // bounded diagnostic
-      val bodyPublisher =
-        client
-          .sendAsync(request.build(), BodyHandlers.ofPublisher())
-          .thenCompose[Body](
-            new java.util.function.Function[HttpResponse[Body], CompletionStage[Body]] {
-              override def apply(response: HttpResponse[Body]): CompletionStage[Body] =
-                if (response.statusCode() / 100 == 2)
-                  CompletableFuture.completedFuture(response.body())
-                else
-                  BoundedBodyReader
-                    .utf8(
-                      new TransformPublisher(
-                        response.body(),
-                        () => new StreamTransformers.ByteBufferListFlatten
-                      ),
-                      EngineSupport.MaxErrorBodyBytes,
-                      errorBodyReadTimeoutMs
-                    )
-                    .thenCompose[Body](
-                      new java.util.function.Function[String, CompletionStage[Body]] {
-                        override def apply(errorBody: String): CompletionStage[Body] =
-                          CompletableFuture.failedFuture[Body](
-                            EngineSupport
-                              .streamStatusException(label, response.statusCode(), errorBody)
-                          )
-                      }
-                    )
-            }
-          )
+        // never expose an error page as stream data: a non-2xx status fails the stream with a
+        // bounded diagnostic
+        val bodyPublisher =
+          client
+            .sendAsync(request.build(), BodyHandlers.ofPublisher())
+            .thenCompose[Body](
+              new java.util.function.Function[HttpResponse[Body], CompletionStage[Body]] {
+                override def apply(response: HttpResponse[Body]): CompletionStage[Body] =
+                  if (response.statusCode() / 100 == 2)
+                    CompletableFuture.completedFuture(response.body())
+                  else
+                    BoundedBodyReader
+                      .utf8(
+                        new TransformPublisher(
+                          response.body(),
+                          () => new StreamTransformers.ByteBufferListFlatten
+                        ),
+                        EngineSupport.MaxErrorBodyBytes,
+                        errorBodyReadTimeoutMs
+                      )
+                      .thenCompose[Body](
+                        new java.util.function.Function[String, CompletionStage[Body]] {
+                          override def apply(errorBody: String): CompletionStage[Body] =
+                            CompletableFuture.failedFuture[Body](
+                              EngineSupport
+                                .streamStatusException(label, response.statusCode(), errorBody)
+                            )
+                        }
+                      )
+              }
+            )
 
-      new ErrorMappedPublisher(
-        new TransformPublisher(
-          // nothing bounds a stream's body after the headers but this idle timeout
-          new IdleTimeoutPublisher(
-            new FuturePublisher(bodyPublisher),
-            streamIdleTimeoutMs,
-            s"no stream data received for $streamIdleTimeoutMs ms"
+        new ErrorMappedPublisher(
+          new TransformPublisher(
+            // nothing bounds a stream's body after the headers but this idle timeout
+            new IdleTimeoutPublisher(
+              new FuturePublisher(bodyPublisher),
+              streamIdleTimeoutMs,
+              s"no stream data received for $streamIdleTimeoutMs ms"
+            ),
+            () => new StreamTransformers.ByteBufferListFlatten
           ),
-          () => new StreamTransformers.ByteBufferListFlatten
-        ),
-        mapStreamError(site, endPoint)
-      )
-    })
+          mapStreamError(site, endPoint)
+        )
+      }
+    )
+
+  // the stream path's form of execRequest's LinkageError case: an exception instead, which the
+  // publisher signals - the error itself would escape it, and the subscriber never hear
+  private def withoutLinkageError[T](body: => T): T =
+    try body
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("send the request", e)
+    }
 
   // mirrors the akka/pekko engines' stream handleException taxonomy
   private def mapStreamError(
@@ -613,7 +629,9 @@ final class JdkWSClientEngine private[ws] (
         (boundary, MultipartBodyBuilder.buildInMemory(formData, boundary))
       }
     }.flatMap { case (boundary, bytes) =>
-      val request = requestBuilder(
+      // built inside execRequest (by name), as on every other call: a request that cannot be
+      // built is then offered to the site's recoverErrors too
+      def request = requestBuilder(
         site,
         endPoint,
         endPointParam,
@@ -646,6 +664,9 @@ final class JdkWSClientEngine private[ws] (
       site.createURL(Some(endPoint), endPointParam),
       params ++ extraStringParams
     )
+    // an https request in a JVM whose TLS cannot start fails here, with the cause named
+    // (java.net.http connects with the JVM's default TLS context)
+    TlsPreflight.check(url, defaultContext = true)
 
     val builder = HttpRequest.newBuilder(requestUri(url, site, endPoint))
     timeouts.requestTimeout.foreach(ms => builder.timeout(Duration.ofMillis(ms)))
@@ -718,8 +739,10 @@ final class JdkWSClientEngine private[ws] (
         s"response body not received within $requestTimeoutMs ms"
       )
 
-    try
-      client.sendAsync(request.build(), handler).whenComplete {
+    try {
+      // the request first: building it checks that TLS can start (before the client exists)
+      val built = request.build()
+      client.sendAsync(built, handler).whenComplete {
         (
           response,
           error
@@ -728,7 +751,14 @@ final class JdkWSClientEngine private[ws] (
           else promise.trySuccess(response)
           ()
       }
-    catch { case NonFatal(e) => promise.tryFailure(e) }
+    } catch {
+      case NonFatal(e) => promise.tryFailure(e)
+      // a class that cannot be loaded while the request is built or handed over (TLS's own
+      // such errors are caught before - the check in requestBuilder, the client): fatal to
+      // Scala, so it would be thrown at the call
+      case e: LinkageError =>
+        promise.tryFailure(TlsPreflight.linkageFailure("send the request", e))
+    }
 
     promise.future.map { rawResponse =>
       val charset = EngineSupport.charsetOf(

@@ -55,6 +55,7 @@ import javax.net.ssl.{SSLContext, TrustManager}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.sys.ShutdownHookThread
 import scala.util.Try
+import scala.util.control.NonFatal
 
 /**
  * The Play WS (Akka) flavor of the site-stateless [[WSClientEngine]] - owns the lazily-created
@@ -138,11 +139,17 @@ class PlayWSClientEngine(
     configBuilder.setHttpAdditionalChannelInitializer(PlayWSClientEngine.channelInitializer)
     // the shaded AHC's own default (TLSv1.2/1.1/1) fails the handshake with TLS-1.3-only hosts -
     // offer the JDK's default client protocols instead, unless the operator configured AHC's list
-    PlayWSClientEngine.tlsProtocols.foreach(protocols =>
-      configBuilder.setEnabledProtocols(protocols)
-    )
-    val asyncHttpClient = new DefaultAsyncHttpClient(configBuilder.build)
-    val client = new StandaloneAhcWSClient(asyncHttpClient)
+    // creating the client sets up TLS: a JVM whose TLS cannot start fails it with a
+    // LinkageError - fatal to Scala, so it would escape the caller's future - an exception instead
+    val client =
+      try {
+        PlayWSClientEngine.tlsProtocols.foreach(protocols =>
+          configBuilder.setEnabledProtocols(protocols)
+        )
+        new StandaloneAhcWSClient(new DefaultAsyncHttpClient(configBuilder.build))
+      } catch {
+        case e: LinkageError => throw TlsPreflight.linkageFailure("create the HTTP client", e)
+      }
 
     // a safety net for engines that are never closed explicitly; removed again in close() -
     // otherwise repeated create/close cycles would accumulate hooks (each retaining a client)
@@ -200,7 +207,7 @@ class PlayWSClientEngine(
     params: Seq[(String, Option[Any])] = Nil,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
 
@@ -244,7 +251,7 @@ class PlayWSClientEngine(
     body: JsValue,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
 
@@ -273,7 +280,7 @@ class PlayWSClientEngine(
     useInMemoryBody: Boolean = false
   )(
     implicit filePartToContent: FilePart => String = contentTypeByExtension
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
     val formData = createMultipartFormData(fileParams, bodyParams)
@@ -301,7 +308,7 @@ class PlayWSClientEngine(
     bodyParams: Seq[(String, Option[Any])] = Nil,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
     // repeated keys (array-style form fields) keep every value
@@ -329,7 +336,7 @@ class PlayWSClientEngine(
     file: java.io.File,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, urlParams, extraHeaders)
 
@@ -352,7 +359,7 @@ class PlayWSClientEngine(
     source: Source[ByteString, _],
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, urlParams, extraHeaders)
 
@@ -406,7 +413,7 @@ class PlayWSClientEngine(
     params: Seq[(String, Option[Any])] = Nil,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
 
@@ -431,7 +438,7 @@ class PlayWSClientEngine(
     bodyParams: Seq[(String, Option[JsValue])] = Nil,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
     val jsonBody = toJsBodyObject(bodyParams)
@@ -491,7 +498,7 @@ class PlayWSClientEngine(
     body: JsValue,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
 
@@ -520,7 +527,7 @@ class PlayWSClientEngine(
     useInMemoryBody: Boolean = false
   )(
     implicit filePartToContent: FilePart => String = contentTypeByExtension
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
     val formData = createMultipartFormData(fileParams, bodyParams)
@@ -548,7 +555,7 @@ class PlayWSClientEngine(
     file: java.io.File,
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
-  ): Future[RichResponse] = {
+  ): Future[RichResponse] = failingFuture(site, endPoint) {
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, urlParams, extraHeaders)
 
@@ -603,7 +610,19 @@ class PlayWSClientEngine(
       else
         baseUrl + paramsString
 
-    val request = client.url(url)
+    // an https request in a JVM whose TLS cannot start fails here (before the client exists),
+    // with the cause named - the exec methods fail their future with it (failingFuture). An
+    // http one too where TLS cannot even create an engine (Java 21+): the client cannot be
+    // created then, and every attempt would leave a timer thread of the AsyncHttpClient behind
+    TlsPreflight
+      .failureForAnyRequest(
+        url,
+        defaultContext = false, // Netty builds a TLS context of its own
+        "Play WS's HTTP client sets up TLS when it is created"
+      )
+      .foreach(e => throw e)
+
+    val request = requestFor(url, site, endPoint)
 
     val requestWithProxy = transportSettings.proxyURL.map { proxyUrl =>
       val (host, port) = ProxyUrlUtil.hostAndPort(proxyUrl)
@@ -620,6 +639,58 @@ class PlayWSClientEngine(
     requestWithProxy.addHttpHeaders(others ++ contentTypes.lastOption: _*)
   }
 
+  // the URL never enters a message (query params may hold API keys). Play WS quotes it whole -
+  // "Invalid URL <url>" for one without a scheme, a host or a numeric port, and at the send for
+  // a scheme that is not http(s) - so both are checked here, and its exception is not kept as
+  // the cause
+  private def requestFor(
+    url: String,
+    site: SiteBinding,
+    endPoint: Option[String]
+  ): StandaloneWSRequest = {
+    def invalid(reason: String) =
+      new CequenceWSException(
+        s"${serviceAndEndpoint(site, endPoint)}: Invalid request URL. $reason."
+      )
+
+    // the client first: its own failures (a closed engine) are not about the URL
+    val wsClient = client
+    if (
+      !url.regionMatches(true, 0, "http://", 0, 7) &&
+      !url.regionMatches(true, 0, "https://", 0, 8)
+    )
+      throw invalid("The scheme must be http or https")
+    try wsClient.url(url)
+    catch {
+      case _: IllegalArgumentException => throw invalid("No valid host name or port")
+    }
+  }
+
+  // a request that cannot be built - an https request in a JVM whose TLS cannot start, an
+  // invalid URL, a request context that throws, a closed engine - fails the returned future (up
+  // to 1.3.0 it was thrown at the call, past the caller's recover), and is offered to the
+  // site's recoverErrors like a failure of the request itself (as on the jdk engine)
+  private def failingFuture(
+    site: SiteBinding,
+    endPoint: String
+  )(
+    body: => Future[RichResponse]
+  ): Future[RichResponse] =
+    try body
+    catch {
+      case NonFatal(e) =>
+        Future.failed[RichResponse](e).recover(siteRecovery(site, Some(endPoint)))
+    }
+
+  private def siteRecovery(
+    site: SiteBinding,
+    endPointForLogging: Option[String]
+  ): PartialFunction[Throwable, RichResponse] =
+    SiteBinding.resolveRecoverErrors(
+      site.recoverErrors,
+      PlayWSClientEngine.defaultRecoverErrors
+    )(serviceAndEndpoint(site, endPointForLogging))
+
   private def execRequestAux(
     site: SiteBinding,
     request: StandaloneWSRequest,
@@ -627,8 +698,6 @@ class PlayWSClientEngine(
     acceptableStatusCodes: Seq[Int] = Nil,
     endPointForLogging: Option[String] = None // only for logging
   ): Future[RichResponse] = {
-    val serviceEndPointName = serviceAndEndpoint(site, endPointForLogging)
-
     exec(request).map { rawResponse =>
       val playWsResponse =
         if (acceptableStatusCodes.contains(rawResponse.status))
@@ -646,12 +715,7 @@ class PlayWSClientEngine(
         status = StatusData(rawResponse.status, rawResponse.body),
         headers = rawResponse.headers.map { case (k, v) => k -> v.toSeq }
       )
-    }.recover(
-      SiteBinding.resolveRecoverErrors(
-        site.recoverErrors,
-        PlayWSClientEngine.defaultRecoverErrors
-      )(serviceEndPointName)
-    )
+    }.recover(siteRecovery(site, endPointForLogging))
   }
 
   // aux

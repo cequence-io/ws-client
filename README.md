@@ -1,5 +1,5 @@
 # WS Client
-[![version](https://img.shields.io/badge/version-1.3.0-green.svg)](CHANGELOG.md) [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](https://opensource.org/licenses/MIT) [![Vulnerability scan](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml/badge.svg)](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml) [![new advisories](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Fnew-advisories.json)](docs/dependencies.md) [![last scan](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Flast-scan.json)](docs/dependencies.md)
+[![version](https://img.shields.io/badge/version-1.3.1-green.svg)](CHANGELOG.md) [![License](https://img.shields.io/badge/License-MIT-lightgrey.svg)](https://opensource.org/licenses/MIT) [![Vulnerability scan](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml/badge.svg)](https://github.com/cequence-io/ws-client/actions/workflows/vulnerability-scan.yml) [![new advisories](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Fnew-advisories.json)](docs/dependencies.md) [![last scan](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fcequence-io%2Fws-client%2Fsecurity-status%2Flast-scan.json)](docs/dependencies.md)
 
 A simple and efficient web-service client for Scala: one API to send requests to RESTful services, handle responses and manage errors - on the HTTP backend of your choice.
 
@@ -52,16 +52,18 @@ A stream consumed in its engine's own library is that engine's own stream - noth
 
 The currently supported Scala versions are **2.12, 2.13** and **3** for the core and the Akka-based modules, and **2.13** and **3** for the Pekko-based modules (per module: [Compatibility and upgrading](docs/compatibility.md#scala-versions)).
 
+**Java:** every module needs **Java 11** or newer (no Java 8). **Post-quantum encryption** needs **Java 25.0.5+** or **Java 27+**, where it is on by default (one exception: `zio-http` on netty-tcnative) - see [Post-quantum TLS](#post-quantum-tls-).
+
 To install the library, add the following dependency to your *build.sbt*
 
 ```
-"io.cequence" %% "ws-client-play-akka" % "1.3.0"     // Akka-based (Play WS 2.x)
+"io.cequence" %% "ws-client-play-akka" % "1.3.1"     // Akka-based (Play WS 2.x)
 ```
 
 or, for the Pekko flavor:
 
 ```
-"io.cequence" %% "ws-client-play-pekko" % "1.3.0"    // Pekko-based (Play WS 3.x)
+"io.cequence" %% "ws-client-play-pekko" % "1.3.1"    // Pekko-based (Play WS 3.x)
 ```
 
 or to *pom.xml* (if you use maven)
@@ -70,14 +72,14 @@ or to *pom.xml* (if you use maven)
 <dependency>
     <groupId>io.cequence</groupId>
     <artifactId>ws-client-play-akka_2.12</artifactId>
-    <version>1.3.0</version>
+    <version>1.3.1</version>
 </dependency>
 ```
 
 If you only need the core abstractions without Akka/Pekko dependencies:
 
 ```
-"io.cequence" %% "ws-client-core" % "1.3.0"
+"io.cequence" %% "ws-client-core" % "1.3.1"
 ```
 
 Any other backend goes in the same way, by its module name from the table above - e.g. `ws-client-jdk` for a client without Akka, Pekko or Play WS. Use one version for all ws-client artifacts.
@@ -126,6 +128,45 @@ The same engine serves any number of sites - pass another `SiteBinding`. See [Si
 - **Upgrading from ≤ 0.8.1:** `ws-client-play` / `ws-client-play-stream` were renamed to `ws-client-play-akka` / `ws-client-play-akka-stream` - exclude the old artifacts.
 
 Details for each: [Compatibility and upgrading](docs/compatibility.md). What changed in which version, behavior changes included: [CHANGELOG.md](CHANGELOG.md).
+
+## Post-quantum TLS 🔒
+
+**On Java 25.0.5+ and Java 27+ every engine encrypts with a post-quantum key exchange - no ws-client setting needed.** The engines use the JDK's TLS (exceptions: `zio-http` with netty-tcnative on the classpath - see the last bullet below - and an sttp backend of your own with a TLS stack of its own), and JDK 27 - like JDK 25 from 25.0.5 (October 2026), which got it as a backport - offers the hybrid key exchange `X25519MLKEM768` (ML-KEM-768 combined with X25519, [JEP 527](https://openjdk.org/jeps/527)) first, by default; every engine negotiates it with a server that supports it (tested for each engine since 1.3.1). That protects recorded traffic against decryption by a future quantum computer ("harvest now, decrypt later"). On older Java the key exchange is classical (X25519, P-256, ...): Java 21 gets the backport in 21.0.14 (due January 2027 - check its release notes for whether it is on by default), Oracle JDK 17 in 17.0.22, OpenJDK 17 and Java 11 not at all so far.
+
+**If your JVM already sets `jdk.tls.namedGroups`** (some hardened setups do), that list replaces the JDK's: keep `X25519MLKEM768` in it, first, and spelled right - the JDK skips a name it does not know without a word, and a list with no name it knows (a typo, `;` as separator) stops TLS on any Java (see *Only on Java 25.0.5+ / 27+* below). Since 1.3.1 ws-client logs a warning when the list holds no post-quantum hybrid on a Java that has them.
+
+**To see what a connection negotiated**, run once with `-Djavax.net.debug=ssl:handshake` - for diagnosis only: it applies to the whole JVM and writes tens of KB to stderr per new TLS connection. The `"ServerHello"` block shows `"named group": X25519MLKEM768` (the ClientHello before it lists the hybrid too, whatever the server picks). Check with the engine you ship - see *Support can differ by address* below.
+
+**By default the JDK falls back to weaker encryption** when a server lacks the stronger one: a classical key exchange for a server without the hybrid, TLS 1.2 (which has no hybrid) for a server without TLS 1.3. To **refuse every fallback**, start the JVM with:
+
+```
+-Djdk.tls.namedGroups=X25519MLKEM768,SecP256r1MLKEM768,SecP384r1MLKEM1024   # hybrid key exchanges only
+-Djdk.tls.client.protocols=TLSv1.3                                          # no TLS 1.2
+```
+
+AES-128 stays allowed by that - the Netty-based engines (`zio-http`, the Play engines) even offer it first. It is not considered broken by quantum computers, but if you need **AES-256 only** (as CNSA 2.0 requires), disable it in a security properties file - `-Djava.security.properties=strict-tls.security`:
+
+```
+# strict-tls.security - REPLACES jdk.tls.disabledAlgorithms: copy your JDK's value from
+# conf/security/java.security (JDK 27's below) and add TLS_AES_128_GCM_SHA256
+jdk.tls.disabledAlgorithms=SSLv3, TLSv1, TLSv1.1, DTLSv1.0, RC4, DES, \
+    MD5withRSA, DH keySize < 1024, EC keySize < 224, 3DES_EDE_CBC, anon, NULL, \
+    ECDH, TLS_RSA_*, rsa_pkcs1_sha1 usage HandshakeSignature, \
+    ecdsa_sha1 usage HandshakeSignature, dsa_sha1 usage HandshakeSignature, \
+    TLS_AES_128_GCM_SHA256
+```
+
+Not `-Djdk.tls.client.cipherSuites`: `zio-http` and the Play engines set their own cipher list and ignore it. Each of these settings was checked on all eight engines on the JDK's TLS (JDK 27), and the strict set against real APIs.
+
+- **Only on Java 25.0.5+ / 27+.** On an older Java the `jdk.tls.namedGroups` line names no group that Java knows, and TLS cannot start at all - as with a misspelled list on any Java: every TLS connection of the JVM fails (`IllegalArgumentException: System property jdk.tls.namedGroups(...) contains no supported named groups`, then `NoClassDefFoundError: Could not initialize class sun.security.ssl...SupportedGroups`). Nothing falls back. Since 1.3.1 every engine fails an https request at once with a `CequenceWSException` saying so ("TLS cannot start in this JVM ..."), before connecting. On Java 21+, where creating a TLS engine fails already, `jdk`, `pekko-http` and the Play engines fail http requests the same way and `sttp` cannot be created (`zio-http` still serves http, as every engine does on Java 11 / 17). Up to 1.3.0 the failure surfaced badly: as a misleading connection error, as a request that never completed, or - on `pekko-http` - as the JVM shutting down.
+- **Set them when the JVM starts** - on the command line, in `JAVA_TOOL_OPTIONS`, or as sbt `javaOptions` with `fork := true`: the JDK reads them once.
+- **Servers without the hybrid then fail the handshake** - in December 2026 for instance AWS Bedrock's runtime endpoints and Azure OpenAI. Check the servers you call first.
+- **Support can differ by address** - one host name can lead to servers with and without the hybrid (one API's IPv4 address negotiated it, its IPv6 addresses did not). `zio-http` tries IPv6 first, the other engines IPv4: by default they can then negotiate different groups with the same host, under these settings one can fail where another works.
+- **They apply to the whole JVM** - every other TLS client in it (database drivers, cloud SDKs) too. A library with a TLS stack of its own (e.g. a gRPC client on BoringSSL) follows its own defaults - some read `jdk.tls.namedGroups`.
+- **Certificates** are still signed classically (RSA / ECDSA) by the servers' CAs - post-quantum certificates are up to them; nothing to configure on the client.
+- **`zio-http` with netty-tcnative** on the classpath (often brought in by another dependency) runs TLS on OpenSSL / BoringSSL, not on the JDK's, on any Java: on BoringSSL it offers the hybrid first by default - on Java 11 to 21 too - on a plain OpenSSL build only classical groups. Netty reads `jdk.tls.namedGroups` (a list with no name the library knows falls back to its defaults, without failing) and `jdk.tls.client.protocols`; the security properties file does not apply (ws-client logs a warning), nor `javax.net.debug`. One catch on Java 21+: where the JDK's TLS cannot start (first bullet), Netty turns TLS 1.3 off for OpenSSL too, so `zio-http` fails https there like the other engines (since 1.3.1; before, a request could fall back to TLS 1.2).
+
+More: [Post-quantum TLS](docs/compatibility.md#post-quantum-tls) in Compatibility and upgrading.
 
 ## Security: dependencies and vulnerability scan 🔐
 
@@ -235,11 +276,11 @@ against the shipped code:
 | ZIO timeout helper lifetime: `ZioCallCompiler.awaitWithin` | 16 |  | ✔ |  | ✔ |
 | `AsyncCall` on ZIO, remaining compiler code: `ZioCallCompiler` | 241 |  |  |  | ✔ |
 | Stream operators: the neutral, Akka / Pekko, fs2 and ZIO interpreters | 2,671 |  |  |  | ✔ |
-| Everything else: the engines, adapters, `json-repair`, the rest of the stream layer (tests only) | 12,775 | | | | |
-| **Shipped code** | **17,532** | | | | |
-| **Lines the layer covers** | | 213 (1.2%) | 1,611 (9.2%) | 1,595 (9.1%) | 3,602 (20.5%) |
+| Everything else: the engines, adapters, `json-repair`, the rest of the stream layer (tests only) | 13,144 | | | | |
+| **Shipped code** | **17,901** | | | | |
+| **Lines the layer covers** | | 213 (1.2%) | 1,611 (9.0%) | 1,595 (8.9%) | 3,602 (20.1%) |
 
-Of the 17,532 lines of shipped code (the handwritten `src/main` Scala and Java of every published module, comments and blank lines left out), **213 (1.2%) are proved for every input**, 520 more are the run loop of `AsyncCall`, whose model is proved and which is compared with it, and **4,757 (27.1%) are in a unit that at least one layer checks**. The Lean column counts only the lines the extractor translated: a proof is about exactly those (the framers' for inputs of at most `Int.MaxValue - 8` bytes).
+Of the 17,901 lines of shipped code (the handwritten `src/main` Scala and Java of every published module, comments and blank lines left out), **213 (1.2%) are proved for every input**, 520 more are the run loop of `AsyncCall`, whose model is proved and which is compared with it, and **4,757 (26.6%) are in a unit that at least one layer checks**. The Lean column counts only the lines the extractor translated: a proof is about exactly those (the framers' for inputs of at most `Int.MaxValue - 8` bytes).
 
 Size of the checks: Lean 8,427 lines (1,840 of them generated by the extractors), 288 theorems and lemmas, 54 headline theorems; TLA+ 9 specs in 2,327 lines, 36 configurations, 41 mutants (each a seeded bug a check must reject).
 <!-- verification-stats:end -->
@@ -260,7 +301,7 @@ each layer does not say is listed in [Verification](docs/verification.md#not-cov
 | [Calls](docs/calls.md) | `AsyncCall` (since 1.3.0): a request as a lazy, backend-neutral value - run as a `Future` or natively as a ZIO effect (interruption aborts the request on `zio-http`); operators, timeouts, `traverse`, bridges |
 | [Streaming](docs/streaming.md) | The stream types at a glance; `AsyncStream` semantics, operators and interop with Akka, Pekko, fs2 and ZIO; downloads; `Source`- and `Flow.Publisher`-typed streams |
 | [Architecture](docs/architecture.md) | Layers, modules and their dependencies, the trait hierarchy, design rules, service adapters |
-| [Compatibility and upgrading](docs/compatibility.md) | Akka vs Pekko, one version for all artifacts, the 1.0.0 artifact rename, logging, Scala and Java versions |
+| [Compatibility and upgrading](docs/compatibility.md) | Akka vs Pekko, one version for all artifacts, the 1.0.0 artifact rename, logging, Scala and Java versions, post-quantum TLS |
 | [Dependencies and vulnerabilities](docs/dependencies.md) | Every module's dependencies per Scala version, bundled libraries included; the daily vulnerability scan and the accepted advisories |
 | [Verification](docs/verification.md) | Small-scope specs, model checks, TLA+ specs and Lean proofs - what they cover and what not |
 | [Changelog](CHANGELOG.md) | Release notes per version, with behavior changes and upgrade notes |

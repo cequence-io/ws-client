@@ -16,7 +16,7 @@ ThisBuild / description := "Generic WebServices client library for Scala with pl
 
 ThisBuild / organization := "io.cequence"
 ThisBuild / scalaVersion := scala213
-ThisBuild / version := "1.3.1-SNAPSHOT"
+ThisBuild / version := "1.3.1"
 ThisBuild / isSnapshot := version.value.endsWith("-SNAPSHOT")
 ThisBuild / crossScalaVersions := List(scala212, scala213, scala32)
 
@@ -239,6 +239,36 @@ lazy val forkedTestsInTarget = Seq(
   verifyKnobs
 )
 
+// each engine's *BrokenTlsSpec runs in a JVM of its own whose TLS cannot start (a key exchange
+// group no JDK has): https requests must fail at once with the cause named - no hang, no JVM
+// exit (see BrokenTlsContract in ws-client-testkit). The other specs keep their own group.
+// -Dwsclient.brokenTls.javaHome=<JDK home> runs that JVM on another Java (CI: 11 and 21; `sbt test`
+// runs it on 17, 25 and 27 - on 21+ creating a TLS engine fails already)
+lazy val brokenTlsJvm =
+  Test / testGrouping := {
+    val groups = (Test / testGrouping).value
+    val isBrokenTls = (test: TestDefinition) => test.name.endsWith("BrokenTlsSpec")
+    val broken = groups.flatMap(_.tests).filter(isBrokenTls)
+    val defaultOptions = (Test / forkOptions).value
+    val options = sys.props
+      .get("wsclient.brokenTls.javaHome")
+      .fold(defaultOptions)(home => defaultOptions.withJavaHome(Some(file(home))))
+    groups.map(group => group.withTests(group.tests.filterNot(isBrokenTls))) ++
+      (if (broken.isEmpty) Nil
+       else
+         Seq(
+           Tests.Group(
+             "broken-tls",
+             broken,
+             Tests.SubProcess(
+               options.withRunJVMOptions(
+                 options.runJVMOptions :+ "-Djdk.tls.namedGroups=ws-client-no-such-group"
+               )
+             )
+           )
+         ))
+  }
+
 // the knobs of the exhaustive specs (-Dwsclient.verify.*: scope, depth, invocation budget) reach
 // a forked test JVM
 lazy val verifyKnobs =
@@ -309,6 +339,7 @@ lazy val `ws-client-play-akka` =
       Test / fork := true,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-akka`, `ws-client-testkit` % Test)
     .aggregate(`ws-client-core`, `ws-client-core-akka`, `json-repair`)
 
@@ -321,6 +352,7 @@ lazy val `ws-client-play-akka-stream` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-akka`, `ws-client-play-akka`, `ws-client-testkit` % Test)
     .aggregate(`ws-client-core`, `ws-client-core-akka`, `ws-client-play-akka`)
 
@@ -359,6 +391,7 @@ lazy val `ws-client-play-pekko` =
       PekkoGenerator.generatorSettings(`ws-client-play-akka`),
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-pekko`, `ws-client-testkit` % Test)
 
 lazy val `ws-client-play-pekko-stream` =
@@ -372,6 +405,7 @@ lazy val `ws-client-play-pekko-stream` =
       PekkoGenerator.generatorSettings(`ws-client-play-akka-stream`),
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-pekko`, `ws-client-play-pekko`, `ws-client-testkit` % Test)
 
 // Fixtures shared by the engine specs (embedded echo/SSE/proxy servers, a latched
@@ -396,6 +430,7 @@ lazy val `ws-client-jdk` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
 
 val sttpVersion = "4.0.3"
@@ -410,6 +445,7 @@ lazy val `ws-client-sttp` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
 
 val zioHttpVersion = "3.11.6"
@@ -443,6 +479,7 @@ lazy val `ws-client-zio-http` =
       publish / skip := false
     )
     // ws-client-zio: the engine's AsyncStreams are native ZIO leaves (since 1.2.0)
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core`, `ws-client-zio`, `ws-client-testkit` % Test)
 
 lazy val `ws-client-pekko-http` =
@@ -455,6 +492,7 @@ lazy val `ws-client-pekko-http` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-pekko`, `ws-client-testkit` % Test)
 
 // Interop with fs2 and ZIO streams (AsyncStream compilers and conversions). Their Scala 3

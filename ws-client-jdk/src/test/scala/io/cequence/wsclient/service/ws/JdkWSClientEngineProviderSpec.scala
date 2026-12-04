@@ -51,6 +51,70 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
+    "tell by the key exchange probe whether a client offers X25519MLKEM768 (both ways)" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbeWith,
+        setNamedGroups,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      import java.net.URI
+      import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+      import scala.concurrent.Future
+
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      def get(client: HttpClient)(url: String): Future[Any] =
+        Future(
+          client.send(
+            HttpRequest.newBuilder(URI.create(url)).build(),
+            HttpResponse.BodyHandlers.discarding()
+          )
+        )
+
+      // the JDK's defaults offer the hybrid first
+      keyExchangeProbeWith(X25519MLKEM768)(get(HttpClient.newHttpClient())).verdict shouldBe
+        Right(())
+
+      // a client restricted to the classical groups does not - a plain SSLSocket: java.net.http
+      // drops the named groups of the SSLParameters it is given on JDK 25 (25.0.5), JDK 27
+      // applies them
+      def classicalGet(url: String): Future[Any] = Future {
+        val uri = URI.create(url)
+        val context = javax.net.ssl.SSLContext.getInstance("TLS")
+        context.init(null, null, null)
+        val socket = context.getSocketFactory
+          .createSocket(uri.getHost, uri.getPort)
+          .asInstanceOf[javax.net.ssl.SSLSocket]
+        try {
+          val parameters = socket.getSSLParameters
+          setNamedGroups(parameters, Seq("x25519", "secp256r1"))
+          socket.setSSLParameters(parameters)
+          socket.startHandshake()
+        } finally socket.close()
+      }
+      val probe = keyExchangeProbeWith(X25519MLKEM768)(classicalGet)
+      probe.noCommonGroup shouldBe true
+      probe.verdict.isLeft shouldBe true
+    }
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
     "drop only the refused headers java.net.http derives itself (never e.g. Referer)" in {
 
       JdkRestrictedHeaders.isRestricted("Host") shouldBe true
@@ -397,6 +461,35 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       subscriber.error.get shouldBe a[CequenceWSException]
       subscriber.error.get.getMessage should include("Invalid request URL")
       subscriber.error.get.getMessage should not include "s3cr3t-key"
+
+      engine.close()
+    }
+
+    // an Error that Scala treats as fatal: without care it is thrown at the call, and a
+    // stream's subscriber never hears of it
+    "fail the future and the stream when building a request ends in a LinkageError" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val site = SiteBinding(
+        "http://localhost:9",
+        requestContextFun = Some(() => throw new NoClassDefFoundError("com/example/Missing"))
+      )
+
+      val failure = intercept[CequenceWSException](
+        Await.result(engine.execGETRich(site, "ping"), 30.seconds)
+      )
+      failure.getMessage should include("Cannot send the request: ")
+      failure.getMessage should include("com/example/Missing")
+
+      val subscriber = new LatchedSubscriber[JsValue]
+      engine.execJsonStreamPublisher(site, "events", "GET").subscribe(subscriber)
+      subscriber.awaitDone(30) shouldBe true
+      subscriber.error.get.getMessage should include("Cannot send the request: ")
+
+      val streamed = intercept[CequenceWSException](
+        Await.result(engine.execRawAsyncStream(site, "events", "GET").runToSeq, 30.seconds)
+      )
+      streamed.getMessage should include("com/example/Missing")
 
       engine.close()
     }
