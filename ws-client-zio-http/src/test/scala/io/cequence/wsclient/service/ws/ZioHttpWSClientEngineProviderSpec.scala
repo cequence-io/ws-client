@@ -95,7 +95,7 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
-    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (25.0.5+, 27+)" in {
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
       import io.cequence.wsclient.testkit.TestServers.{
         keyExchangeProbe,
         tlsSupportsGroup,
@@ -103,7 +103,7 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       }
       assume(
         tlsSupportsGroup(X25519MLKEM768),
-        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+        s"this JDK's TLS has no $X25519MLKEM768"
       )
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try keyExchangeProbe(engine).verdict shouldBe Right(())

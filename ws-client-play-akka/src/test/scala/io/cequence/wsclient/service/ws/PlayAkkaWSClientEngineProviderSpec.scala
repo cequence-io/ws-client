@@ -15,6 +15,7 @@ import io.cequence.wsclient.service.spi.{
   TransportSettings,
   WSClientEngineRegistry
 }
+import io.cequence.wsclient.testkit.UnbuildableRequestContract
 import io.cequence.wsclient.testkit.TestServers.{
   CookieIsolation,
   cookieIsolation,
@@ -93,7 +94,7 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
-    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (25.0.5+, 27+)" in {
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
       import io.cequence.wsclient.testkit.TestServers.{
         keyExchangeProbe,
         tlsSupportsGroup,
@@ -101,7 +102,7 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       }
       assume(
         tlsSupportsGroup(X25519MLKEM768),
-        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+        s"this JDK's TLS has no $X25519MLKEM768"
       )
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try keyExchangeProbe(engine).verdict shouldBe Right(())
@@ -709,6 +710,12 @@ class PlayAkkaWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
         all(systemThreads.map(_.isDaemon).toSeq) shouldBe true
       } finally
         engine.close()
+    }
+
+    "fail a request it cannot build with that failure itself, the URL never in it" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try UnbuildableRequestContract.problems(engine) shouldBe empty
+      finally engine.close()
     }
 
     "refuse to create a client after close() (close/first-use ordering)" in {

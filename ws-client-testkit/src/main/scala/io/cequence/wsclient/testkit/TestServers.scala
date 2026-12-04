@@ -489,9 +489,9 @@ object TestServers {
   val X25519MLKEM768 = "X25519MLKEM768"
 
   /**
-   * Whether this JVM's TLS implements the key exchange `group` (e.g. [[X25519MLKEM768]]: JDK
-   * 25.0.5+, 27+). Read from a throwaway `SSLContext`, never `SSLContext.getDefault`, which
-   * would initialize the JVM-wide default context.
+   * Whether this JVM's TLS implements the key exchange `group` (e.g. [[X25519MLKEM768]]). Read
+   * from a throwaway `SSLContext`, never `SSLContext.getDefault`, which would initialize the
+   * JVM-wide default context.
    */
   def tlsSupportsGroup(group: String): Boolean =
     Try {

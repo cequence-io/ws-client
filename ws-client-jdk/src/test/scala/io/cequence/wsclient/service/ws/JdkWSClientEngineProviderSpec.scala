@@ -64,7 +64,7 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
       assume(
         tlsSupportsGroup(X25519MLKEM768),
-        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+        s"this JDK's TLS has no $X25519MLKEM768"
       )
       def get(client: HttpClient)(url: String): Future[Any] =
         Future(
@@ -100,7 +100,7 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       probe.verdict.isLeft shouldBe true
     }
 
-    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it (25.0.5+, 27+)" in {
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
       import io.cequence.wsclient.testkit.TestServers.{
         keyExchangeProbe,
         tlsSupportsGroup,
@@ -108,7 +108,7 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       }
       assume(
         tlsSupportsGroup(X25519MLKEM768),
-        s"this JDK's TLS has no $X25519MLKEM768 (25.0.5+, 27+)"
+        s"this JDK's TLS has no $X25519MLKEM768"
       )
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try keyExchangeProbe(engine).verdict shouldBe Right(())
@@ -461,6 +461,35 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       subscriber.error.get shouldBe a[CequenceWSException]
       subscriber.error.get.getMessage should include("Invalid request URL")
       subscriber.error.get.getMessage should not include "s3cr3t-key"
+
+      engine.close()
+    }
+
+    // an Error that Scala treats as fatal: without care it is thrown at the call, and a
+    // stream's subscriber never hears of it
+    "fail the future and the stream when building a request ends in a LinkageError" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val site = SiteBinding(
+        "http://localhost:9",
+        requestContextFun = Some(() => throw new NoClassDefFoundError("com/example/Missing"))
+      )
+
+      val failure = intercept[CequenceWSException](
+        Await.result(engine.execGETRich(site, "ping"), 30.seconds)
+      )
+      failure.getMessage should include("Cannot send the request: ")
+      failure.getMessage should include("com/example/Missing")
+
+      val subscriber = new LatchedSubscriber[JsValue]
+      engine.execJsonStreamPublisher(site, "events", "GET").subscribe(subscriber)
+      subscriber.awaitDone(30) shouldBe true
+      subscriber.error.get.getMessage should include("Cannot send the request: ")
+
+      val streamed = intercept[CequenceWSException](
+        Await.result(engine.execRawAsyncStream(site, "events", "GET").runToSeq, 30.seconds)
+      )
+      streamed.getMessage should include("com/example/Missing")
 
       engine.close()
     }

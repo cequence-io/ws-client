@@ -37,8 +37,8 @@ jobs:
 
   # the LTS JDK 25 and the newest JDK: every module compiles for each of its Scala versions
   # (Scala 3.2 with -release:11, project/Scala32OnNewerJdk.scala), and the Scala 2.13 tests pass
-  # - among them the post-quantum hybrid key exchange (X25519MLKEM768: JDK 25.0.5+, 27+), which
-  # every engine must negotiate; on JDK 17 those tests are skipped
+  # - among them the post-quantum hybrid key exchange (X25519MLKEM768, which these JDKs have),
+  # which every engine must negotiate; on a JDK without it (17 today) those tests are skipped
   newest-jdk:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -59,8 +59,9 @@ jobs:
       - name: Test (Scala 2.13)
         run: sbt test
 
-  # each engine in a JVM whose TLS cannot start (*BrokenTlsSpec - part of `sbt +test` on 17)
-  # on Java 11 and 21 too: on 21 creating a TLS engine fails already. sbt itself runs on 17
+  # each engine in a JVM whose TLS cannot start (*BrokenTlsSpec - part of `sbt +test` on 17 and
+  # `sbt test` on 25 / 27) on Java 11 and 21 too: on 21+ creating a TLS engine fails already.
+  # sbt itself runs on 17
   broken-tls:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -102,7 +102,7 @@ class PlayWSStreamClientEngine(
     maxFrameLength: Option[Int] = None,
     stripPrefix: Option[String] = None,
     stripSuffix: Option[String] = None
-  ): Source[JsValue, NotUsed] = {
+  ): Source[JsValue, NotUsed] = failingSource {
     implicit val unmarshaller =
       frameMarshaller(stripPrefix = stripPrefix, stripSuffix = stripSuffix)
 
@@ -189,17 +189,19 @@ class PlayWSStreamClientEngine(
     SourceInterop.byteStringEngineLeaf(
       Source
         .lazySource(() =>
-          execRawStream(
-            site,
-            endPoint,
-            method,
-            endPointParam,
-            params,
-            bodyParams,
-            extraHeaders
+          failingSource(
+            rawStream(
+              site,
+              endPoint,
+              method,
+              endPointParam,
+              params,
+              bodyParams,
+              extraHeaders
+            )
+              // the Cequence taxonomy, as on the publisher path
+              .recover(handleException[ByteString](site, endPoint))
           )
-            // the Cequence taxonomy, as on the publisher path
-            .recover(handleException[ByteString](site, endPoint))
         )
         .mapMaterializedValue(_ => NotUsed)
     )(materializer)
@@ -217,7 +219,7 @@ class PlayWSStreamClientEngine(
     implicit um: Unmarshaller[ByteString, T],
     materializer: Materializer
   ): Source[T, NotUsed] =
-    execRawStream(
+    rawStream(
       site,
       endPoint,
       method,
@@ -266,17 +268,21 @@ class PlayWSStreamClientEngine(
     extraHeaders: Seq[(String, String)]
   ): java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer] =
     SourcePublishersAkka.deferred(
-      execRawStream(site, endPoint, method, endPointParam, params, bodyParams, extraHeaders)
-        // normalize transport failures to the Cequence taxonomy on the PUBLISHER path only,
-        // matching the jdk engine (the Source-typed execRawStream keeps its raw errors)
-        .recover(handleException(site, endPoint))
-        .map(_.asByteBuffer)
+      failingSource(
+        rawStream(site, endPoint, method, endPointParam, params, bodyParams, extraHeaders)
+          // normalize transport failures to the Cequence taxonomy on the PUBLISHER path only,
+          // matching the jdk engine (the Source-typed execRawStream keeps its raw errors)
+          .recover(handleException(site, endPoint))
+          .map(_.asByteBuffer)
+      )
     )
 
-  // a request that cannot be built (e.g. an https request in a JVM whose TLS cannot start) fails
-  // the stream instead of throwing at the call
-  private def failingSource(body: => Source[ByteString, NotUsed])
-    : Source[ByteString, NotUsed] =
+  // a request that cannot be built (an https request in a JVM whose TLS cannot start, a
+  // request context that throws, a closed engine) fails the stream instead of throwing at the
+  // call - with that exception itself: this wraps a whole stream, OUTSIDE its
+  // `recover(handleException)`, which is for the failures of a request that was sent (it logs
+  // at ERROR and rethrows as a CequenceWSException)
+  private def failingSource[T](body: => Source[T, NotUsed]): Source[T, NotUsed] =
     try body
     catch { case NonFatal(e) => Source.failed(e) }
 
@@ -288,7 +294,21 @@ class PlayWSStreamClientEngine(
     params: Seq[(String, Option[Any])],
     bodyParams: Seq[(String, Option[JsValue])],
     extraHeaders: Seq[(String, String)]
-  ): Source[ByteString, NotUsed] = failingSource {
+  ): Source[ByteString, NotUsed] =
+    failingSource(
+      rawStream(site, endPoint, method, endPointParam, params, bodyParams, extraHeaders)
+    )
+
+  // the raw stream; THROWS when the request cannot be built (see failingSource)
+  private def rawStream(
+    site: SiteBinding,
+    endPoint: String,
+    method: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    bodyParams: Seq[(String, Option[JsValue])],
+    extraHeaders: Seq[(String, String)]
+  ): Source[ByteString, NotUsed] = {
     val prefix = serviceAndEndpoint(site, Some(endPoint))
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)

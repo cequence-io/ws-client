@@ -13,6 +13,20 @@ Use one version for all ws-client artifacts on a classpath (see
   test for each engine, run in CI on JDK 25 and 27. ws-client never sets the key exchange groups, so the JDK decides;
   on older JDKs the key exchange stays classical. See
   [Post-quantum TLS](docs/compatibility.md#post-quantum-tls).
+- **A warning when a JVM setting silently keeps the key exchange classical.** When
+  `jdk.tls.namedGroups` leaves out every post-quantum hybrid (`X25519MLKEM768`,
+  `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) - a list that predates them, or misspells one next
+  to a classical group (the JDK skips an unknown name without a word) - on a JDK that has them,
+  the engines' TLS check logs a warning, once per JVM. `zio-http` on netty-tcnative (OpenSSL /
+  BoringSSL, not the JDK's TLS) logs one when the security property
+  `jdk.tls.disabledAlgorithms` disables a TLS 1.3 cipher suite, or TLS 1.2 while
+  `jdk.tls.client.protocols` still allows it: OpenSSL does not read that property. Entries are
+  read as the JDK reads them (any letter case, `TLS_AES_128_*`).
+- **Play engines: an invalid request URL never enters a failure or the log.** Play WS quotes
+  the whole URL - query string, so an API key passed as a parameter, included - in its "Invalid
+  URL" exception. A URL without an http(s) scheme, a host or a numeric port now fails with a
+  `CequenceWSException` "Invalid request URL" that gives the reason only (as on the `jdk`
+  engine), on the Future, stream and call paths.
 
 **Fixes**
 
@@ -28,21 +42,36 @@ Use one version for all ws-client artifacts on a classpath (see
 - **A JVM whose TLS cannot start: every engine fails an https request at once, naming the
   cause.** A JVM-wide TLS setting can stop TLS altogether - the hybrid-only
   `jdk.tls.namedGroups` of [strict post-quantum TLS](README.md#post-quantum-tls-) does on Java
-  11 / 17 / 21 - and the JDK then throws `ExceptionInInitializerError` / `NoClassDefFoundError`,
+  11 / 17 / 21, a misspelled list on any Java - and the JDK then throws `ExceptionInInitializerError` / `NoClassDefFoundError`,
   errors Scala and Pekko treat as fatal. Up to 1.3.0 that surfaced badly: `pekko-http` let the
   error reach Pekko, whose `jvm-exit-on-fatal-error` stopped the JVM; a request on `jdk` (Java
   21) or a Play stream engine never completed; others reported a closed connection or an empty
   `ClosedChannelException`. Now the engines check once per JVM (a TLS ClientHello built in
   memory) and fail an https request, call or stream with a `CequenceWSException` - "TLS cannot
-  start in this JVM", the JDK's reason and the TLS settings set - before opening a connection.
-  On Java 21 creating a TLS engine fails already, and most HTTP libraries create one for any
+  start in this JVM", the JDK's reason, the TLS settings set and the Java version - before
+  opening a connection. On Java 21+ creating a TLS engine fails already, and most HTTP libraries create one for any
   client or connection: there `jdk`, `pekko-http` and the Play engines fail http requests with
-  the same exception, and `sttp` fails at engine creation (`zio-http` still serves http). CI
+  the same exception (saying that http fails too, and why), and `sttp` fails at engine creation
+  (`zio-http` still serves http). The failure is offered to a site's `recoverErrors` on every
+  engine. Only the JDK's TLS is checked, and only where an engine uses it: not for an sttp
+  backend you pass in, not for `jdk`, `sttp` and `pekko-http` when the JVM's default
+  `SSLContext` comes from another TLS provider (`SSLContext.setDefault`), and for `zio-http` on
+  netty-tcnative only where Netty's OpenSSL depends on the JDK's TLS (Java 21+, see below). CI
   runs every engine in a JVM whose TLS cannot start, on Java 11, 17, 21, 25 and 27.
 - **Play engines: a request that cannot be built fails the returned future** (or stream) - an
-  https request in such a JVM, a `requestContextFn` that throws, a closed engine - instead of
-  throwing at the call, past the caller's `recover`. **Behavior change** for code that caught
-  it at the call.
+  https request in such a JVM, an invalid URL, a `requestContextFn` that throws, a closed
+  engine - instead of throwing at the call, past the caller's `recover`. It fails with that
+  exception itself, on the stream paths too, and on the Future path a site's `recoverErrors`
+  is offered it (as on the `jdk` engine). **Behavior change** for code that caught it at the
+  call.
+- **Play engines: no thread left behind by a client that cannot be created.** Where TLS cannot
+  even create an engine (Java 21+ in such a JVM), an http request used to try to create the
+  AsyncHttpClient again every time, and each failed attempt could leave a timer thread running
+  (with the shaded client's `enabledProtocols` configured). Such a request now fails before
+  the client is created.
+- **`jdk`: a stream whose request ends in a `LinkageError` fails** (a class that cannot be
+  loaded while the request is built) - with a `CequenceWSException`, as its futures do. The
+  subscriber was never told.
 
 **Docs**
 
@@ -50,7 +79,15 @@ Use one version for all ws-client artifacts on a classpath (see
   for the post-quantum key exchange; how to refuse a fallback to weaker TLS (hybrid key exchange only,
   TLS 1.3 only, AES-256 only) - which JVM settings every engine honors (checked on all eight:
   `jdk.tls.client.cipherSuites` is ignored by `zio-http` and the Play engines, the
-  `jdk.tls.disabledAlgorithms` security property is not).
+  `jdk.tls.disabledAlgorithms` security property is not); how to see what a connection
+  negotiated (`-Djavax.net.debug=ssl:handshake`, for diagnosis only).
+- **Compatibility: `zio-http` on netty-tcnative.** It runs TLS on OpenSSL / BoringSSL whatever
+  the Java version: on BoringSSL it offers the hybrid first on Java 11-21 too; Netty reads
+  `jdk.tls.namedGroups` and `jdk.tls.client.protocols`, not the security properties file. One
+  dependence on the JDK's TLS remains: on Java 21+, in a JVM whose JDK TLS cannot start, Netty
+  turns TLS 1.3 off for OpenSSL as well - ws-client fails https there like every other engine,
+  instead of letting a request fall back to TLS 1.2. Also: a server's hybrid support can differ
+  by address, and `zio-http` connects IPv6 first.
 
 **Build**
 

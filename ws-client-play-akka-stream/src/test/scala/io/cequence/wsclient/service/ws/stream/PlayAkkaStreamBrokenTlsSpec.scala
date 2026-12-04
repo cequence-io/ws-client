@@ -4,12 +4,12 @@ import io.cequence.wsclient.testkit.BrokenTlsContract
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
-// the build runs this spec in a JVM of its own, whose TLS cannot start (brokenTlsJvm)
+// the build runs this spec in a JVM of its own, whose TLS cannot start (brokenTlsJvm) - in
+// any other JVM it fails, saying so
 class PlayAkkaStreamBrokenTlsSpec extends AnyWordSpec with Matchers {
 
   "The play-akka-stream engine, in a JVM whose TLS cannot start," should {
     "fail https requests at once, naming the cause - never hang or stop the JVM" in {
-      assume(BrokenTlsContract.inBrokenTlsJvm, BrokenTlsContract.runSeparately)
       BrokenTlsContract.problems("play-akka-stream") shouldBe empty
     }
   }

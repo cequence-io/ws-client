@@ -43,8 +43,10 @@ final class SttpWSClientEngine private[ws] (
   private[ws] val backend: Backend[Future],
   override val transportSettings: TransportSettings,
   // sttp on its own java.net.http backend (the provider, copy): drop the headers java.net.http
-  // refuses; a caller-supplied backend is never filtered
-  filterRestrictedHeaders: Boolean
+  // refuses, and check that the JDK's TLS can start. A caller-supplied backend is never
+  // filtered nor checked - its HTTP client and its TLS are the caller's (Netty on OpenSSL,
+  // OkHttp on Conscrypt, a stub)
+  ownJdkBackend: Boolean
 )(
   implicit override protected val ec: ExecutionContext
 ) extends WSClientEngine
@@ -71,7 +73,7 @@ final class SttpWSClientEngine private[ws] (
     new SttpWSClientEngine(
       SttpWSClientEngine.buildBackend(transportSettings),
       transportSettings,
-      filterRestrictedHeaders = true
+      ownJdkBackend = true
     )(ec)
 
   // sttp maps only the request timeout (per request); a partially-specified Timeouts falls
@@ -362,7 +364,7 @@ final class SttpWSClientEngine private[ws] (
     // Content-Length, Expect, Upgrade from a caller; a caller-supplied backend gets every header
     val allHeaders = requestContext.authHeaders ++ extraHeaders
     val headers =
-      if (filterRestrictedHeaders) JdkRestrictedHeaders.filter(allHeaders) else allHeaders
+      if (ownJdkBackend) JdkRestrictedHeaders.filter(allHeaders) else allHeaders
     // a name the caller repeats (e.g. Anthropic's one `anthropic-beta` line per flag) keeps
     // every value - up to 1.2.0 (sttp's default Replace) only the last one went out. A name's
     // FIRST caller value still replaces what basicRequest pre-sets (Accept-Encoding), and
@@ -517,10 +519,16 @@ final class SttpWSClientEngine private[ws] (
     endPointForLogging: Option[String],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] =
-    // an https request in a JVM whose TLS cannot start fails here, with the cause named
-    TlsPreflight.failureFor(request.uri.toString) match {
-      case Some(tlsFailure) => Future.failed(tlsFailure)
-      case None             => send(site, request, endPointForLogging, acceptableStatusCodes)
+    // on its own backend (java.net.http, on the JVM's default TLS context) an https request in
+    // a JVM whose TLS cannot start fails here, with the cause named - offered to the site's
+    // recoverErrors like a failure of the send
+    (if (ownJdkBackend) TlsPreflight.failureFor(request.uri.toString, defaultContext = true)
+     else None) match {
+      case Some(tlsFailure) =>
+        Future
+          .failed[RichResponse](tlsFailure)
+          .recover(recoverErrors(site)(serviceAndEndpoint(site, endPointForLogging)))
+      case None => send(site, request, endPointForLogging, acceptableStatusCodes)
     }
 
   private def send(
@@ -585,7 +593,7 @@ object SttpWSClientEngine {
       )
     }.getOrElse(optionsWithTimeout)
 
-    // the backend builds a java.net.http HttpClient, which on Java 21 initializes TLS: a JVM
+    // the backend builds a java.net.http HttpClient, which on Java 21+ initializes TLS: a JVM
     // whose TLS cannot start fails it with a LinkageError - an exception instead
     try HttpClientFutureBackend(options)
     catch {

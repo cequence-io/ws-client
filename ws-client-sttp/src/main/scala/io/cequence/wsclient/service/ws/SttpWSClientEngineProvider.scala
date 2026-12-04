@@ -30,7 +30,7 @@ class SttpWSClientEngineProvider extends WSClientEngineProvider {
     new SttpWSClientEngine(
       SttpWSClientEngine.buildBackend(settings),
       settings,
-      filterRestrictedHeaders = true
+      ownJdkBackend = true
     )
   }
 }

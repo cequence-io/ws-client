@@ -118,7 +118,10 @@ transport-failure normalization: your partial function sees the Cequence excepti
 unresolvable hosts on every engine, so recovery written for those is portable. Other failures
 reach it as the engine reports them - a refused connection is a `java.net.ConnectException` (or
 a wrapper of it) on the Play, `pekko-http`, `zio-http` and `jdk` engines and a
-`CequenceWSException` on `sttp`, so match on the cause chain there.
+`CequenceWSException` on `sttp`, so match on the cause chain there. The failure of an https
+request in a JVM whose TLS cannot start (a `CequenceWSException`, see
+[Post-quantum TLS](compatibility.md#post-quantum-tls)) reaches it on every engine as well
+(since 1.3.1).
 
 **Dynamic request context** (`SiteBinding.requestContextFun`): when set, the request context is
 re-evaluated on every request - e.g. to refresh an expiring auth token - on all engines.

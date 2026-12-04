@@ -242,8 +242,8 @@ lazy val forkedTestsInTarget = Seq(
 // each engine's *BrokenTlsSpec runs in a JVM of its own whose TLS cannot start (a key exchange
 // group no JDK has): https requests must fail at once with the cause named - no hang, no JVM
 // exit (see BrokenTlsContract in ws-client-testkit). The other specs keep their own group.
-// -Dwsclient.brokenTls.javaHome=<JDK home> runs that JVM on another Java (CI: 11 and 21 - on 21
-// creating a TLS engine fails already)
+// -Dwsclient.brokenTls.javaHome=<JDK home> runs that JVM on another Java (CI: 11 and 21; `sbt test`
+// runs it on 17, 25 and 27 - on 21+ creating a TLS engine fails already)
 lazy val brokenTlsJvm =
   Test / testGrouping := {
     val groups = (Test / testGrouping).value

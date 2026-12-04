@@ -452,7 +452,8 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
   the server's certificate picks, and every "reject" test asserts at least one - so a
   server-side handshake failure cannot pass as the client rejecting the certificate
 - A JVM whose TLS cannot start (since 1.3.1): a JVM-wide setting can stop TLS altogether (the
-  hybrid-only `jdk.tls.namedGroups` on Java 11 / 17 / 21), and the JDK then throws
+  hybrid-only `jdk.tls.namedGroups` on Java 11 / 17 / 21, a misspelled list on any Java), and
+  the JDK then throws
   `ExceptionInInitializerError` / `NoClassDefFoundError` - fatal to Scala's `NonFatal` (a
   promise never completed) and to Pekko (`jvm-exit-on-fatal-error` stops the JVM).
   `TlsPreflight` (core) builds a ClientHello in memory once per JVM; every engine calls it
@@ -460,16 +461,40 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
   zio-http: `buildRequest`) and fails the request, call or stream with a `CequenceWSException`
   naming the cause - pekko-http never gets the request. `TlsPreflight.linkageFailure` turns a
   `LinkageError` from creating an HTTP client (java.net.http's and AHC's need a TLS engine on
-  Java 21, where creating one fails already) into the same exception; pekko-http's pool creates
-  a TLS engine for every connection (`TLSPlacebo`, on a dispatcher thread), so there
-  `failureForEveryConnection` fails http requests too. Each engine module's `*BrokenTlsSpec` runs `BrokenTlsContract` (testkit) in
+  Java 21+, where creating one fails already) into the same exception, whose text then says
+  that http fails too. Where no TLS engine can be created, `failureForAnyRequest` fails http
+  requests before the library is asked: pekko-http's pool creates a TLS engine for every
+  connection (`TLSPlacebo`, on a dispatcher thread), and the Play engines' AsyncHttpClient
+  cannot be created - each failed creation leaves a timer thread behind, so it is never tried.
+  The check concerns the JDK's TLS only, on a context of its own from the first TLS provider
+  (what Netty connects with: zio-http, Play). java.net.http and pekko-http connect with the
+  JVM's default `SSLContext`: jdk, sttp and pekko-http pass `defaultContext = true`, and the
+  failure is skipped when that context is another provider's (`SSLContext.setDefault`). Not
+  checked at all: an sttp backend of the caller's (`ownJdkBackend` is false), and zio-http on
+  netty-tcnative - except where Netty's OpenSSL depends on the JDK's TLS
+  (`ZioHttpWSClientEngine.checksJdkTls`: on Java 21+ Netty turns TLS 1.3 off when the JDK's
+  TLS cannot answer whether it exists). The failure is offered to the site's `recoverErrors`
+  on every engine. Each engine module's `*BrokenTlsSpec` runs `BrokenTlsContract` (testkit) in
   a JVM of its own, started with `-Djdk.tls.namedGroups=ws-client-no-such-group` (a group no
   JDK has - TLS cannot start on any Java): https GET / POST / call / stream fail within 20 s,
-  naming the cause, without opening a connection; http still works or fails as clearly. The
-  build's `brokenTlsJvm` setting puts the spec in that JVM (its own `testGrouping` group);
-  run anywhere else it cancels itself. `-Dwsclient.brokenTls.javaHome=<JDK home>` runs that JVM
+  naming the cause, without opening a connection, and a site's `recoverErrors` gets the
+  failure; engine creation and http are held to the documented outcome per engine and Java
+  (Java 11 / 17: every engine is created and serves http; Java 21+: sttp cannot be created,
+  http fails as clearly on jdk / pekko-http / Play, zio-http serves it) - change the contract
+  with the docs. The build's `brokenTlsJvm` setting puts the spec in that JVM (its own
+  `testGrouping` group); run anywhere else the spec FAILS, saying so (the contract tests TLS
+  itself, so the group name lives in build.sbt only).
+  `-Dwsclient.brokenTls.javaHome=<JDK home>` runs that JVM
   on another Java: the CI job `broken-tls` does on 11 and 21 (`sbt +test` covers 17,
-  `newest-jdk` 25 and 27)
+  `newest-jdk` 25 and 27). Where TLS starts, `TlsPreflight` reads the `supported_groups` of its
+  ClientHello and warns once when `jdk.tls.namedGroups` leaves out every post-quantum hybrid
+  (0x11eb / 0x11ec / 0x11ed) on a JDK that has `X25519MLKEM768` (`knowsHybrid`: a ClientHello
+  limited to it via `SSLParameters.setNamedGroups`, Java 20+); zio-http on netty-tcnative
+  warns (`TlsPreflight.notOnOtherTls`) when `jdk.tls.disabledAlgorithms` disables what
+  OpenSSL still offers - entries read as the JDK reads them (any case, `TLS_..._*`), TLS 1.2
+  only while `jdk.tls.client.protocols` allows it. `TlsPreflightSpec` covers both; the
+  warnings, the default-context case (Conscrypt) and zio-http on netty-tcnative were checked by
+  hand on JDK 17 / 21 / 25.0.5 / 27 (netty-tcnative-boringssl-static, not a test dependency)
 - The forked test JVMs of core, core-akka and core-pekko run in `target/`: TestNG (the Reactive
   Streams TCK suites) writes report files into the working directory
 
@@ -792,7 +817,10 @@ the spec is a theorem (proved the only one, or shown by a computed witness).
   tables, installation, quick start, the short "Good to know" list, the generated dependency
   matrix with the vulnerability-scan badge (the user asked for it there, 2026-11-19 - never
   edit it by hand; the scan badges in the top badge row and the "Scanned every day" line
-  below the feature list point to it) and the Documentation table.
+  below the feature list point to it), the "Post-quantum TLS" section (asked for there,
+  2026-12-03: the Java versions, the strict no-fallback settings and what to know before
+  setting them - `docs/compatibility.md#post-quantum-tls` stays the complete reference, so
+  whatever the README says about it is there too) and the Documentation table.
   Its badge and dependency snippets stay at the RELEASED version until the next one is on Maven
   Central.
 - Topic pages live in `docs/` (`engines.md`, `sites-and-requests.md`, `streaming.md`,
@@ -1103,7 +1131,14 @@ Style" and Odersky's "Lean Scala".
   exception into a message. The jdk engine reports an invalid request URL as a
   `CequenceWSException` with only the reason and the position (`requestUri`: `URI.create`'s
   message quotes the whole URL), as a failed future - a request that cannot be built (an
-  invalid URL, a throwing request-context function) never throws out of the call
+  invalid URL, a throwing request-context function) never throws out of the call. The Play
+  engines do the same (`requestFor`: Play WS's "Invalid URL <url>" is replaced, not kept as
+  the cause; a scheme other than http(s) is refused there too, before the send would quote
+  it). On jdk and Play such a failure is the exception itself on every path - on the Play
+  stream engines `failingSource` wraps a whole stream OUTSIDE its `recover(handleException)`,
+  which would log it at ERROR and rethrow it as a `CequenceWSException` - and on the Future
+  path it is offered to the site's `recoverErrors`. `UnbuildableRequestContract` (testkit)
+  holds the four Play engines to it
 - `StreamTransformers.DelimiterFramer` (jdk / zio-http SSE framing) tracks frames by offset and
   compacts its buffer once per chunk - keep it linear per chunk (`DelimiterFramerSpec` diffs it
   against the 1.1.2 implementation)
@@ -1125,7 +1160,7 @@ Style" and Odersky's "Lean Scala".
   JVM-wide counter
 - Restricted headers (since 1.2.0): `java.net.http` throws for headers it sets itself (`Host`,
   `Connection`, ...). The jdk engine and the sttp engine ON ITS OWN JDK BACKEND
-  (its `filterRestrictedHeaders` constructor flag: a caller-supplied sttp backend is never filtered) drop
+  (its `ownJdkBackend` constructor flag: a caller-supplied sttp backend is never filtered) drop
   them with a one-time warning via `JdkRestrictedHeaders` (core, `private[wsclient]`) - only a
   header java.net.http derives itself (host, connection, content-length, expect, upgrade) AND
   the running JDK refuses (a throwaway `HttpRequest.Builder.header` probe, cached per name, so

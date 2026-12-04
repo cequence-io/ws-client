@@ -1,7 +1,13 @@
 package io.cequence.wsclient.testkit
 
 import com.sun.net.httpserver.HttpExchange
-import io.cequence.wsclient.domain.{CequenceWSException, RichResponse, SiteBinding}
+import io.cequence.wsclient.domain.{
+  CequenceWSException,
+  RichResponse,
+  SimpleRichResponse,
+  SiteBinding,
+  StatusData
+}
 import io.cequence.wsclient.service.{WSClientEngine, WSClientOutputStreamCore}
 import io.cequence.wsclient.service.spi.{TransportSettings, WSClientEngineRegistry}
 import play.api.libs.json.JsString
@@ -10,7 +16,6 @@ import java.io.IOException
 import java.net.{ServerSocket, Socket}
 import java.nio.ByteBuffer
 import java.util.concurrent.{ConcurrentLinkedQueue, TimeoutException}
-import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.{KeyManager, SSLContext, TrustManager}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
@@ -23,22 +28,26 @@ import scala.util.control.NonFatal
  * hybrid (11 / 17 / 21) - and the JDK then fails with errors that Scala treats as fatal (a
  * request that never completes) and Pekko as a reason to stop the JVM. Every https request
  * must fail at once, with the cause named, on the Future, stream and call paths, without
- * opening a connection; an http request must still complete, or fail as clearly.
+ * opening a connection - a failure the site's `recoverErrors` is offered, on every engine.
  *
- * Runs in a JVM of its own, started with `-Djdk.tls.namedGroups=`[[NoSuchGroup]]: each engine
- * module's `*BrokenTlsSpec`, which the build puts in such a JVM (`brokenTlsJvm` in build.sbt).
- * Should that JVM stop (Pekko's `jvm-exit-on-fatal-error`), sbt fails the run.
+ * What does not need TLS depends on how far TLS gets, and the contract holds each engine to
+ * what the docs say (compatibility.md, "Post-quantum TLS"). Where only the handshake fails
+ * (Java 11 / 17) every engine is created and serves http. Where not even a TLS engine can be
+ * created (Java 21+), an HTTP client that sets up TLS regardless cannot work: the sttp engine
+ * cannot be created (its java.net.http backend), http fails as clearly on the jdk, pekko-http
+ * and Play engines, and zio-http serves it.
+ *
+ * Runs in a JVM of its own whose TLS cannot start - one started with `jdk.tls.namedGroups`
+ * naming a group no JDK has: each engine module's `*BrokenTlsSpec`, which the build puts in
+ * such a JVM (`brokenTlsJvm` in build.sbt). In any other JVM the contract FAILS (it tests TLS
+ * itself, not how the JVM was started). Should that JVM stop (Pekko's
+ * `jvm-exit-on-fatal-error`), sbt fails the run.
  */
 object BrokenTlsContract {
 
-  /** A key exchange group no JDK has: naming only it stops TLS on every Java version. */
-  val NoSuchGroup = "ws-client-no-such-group"
-
-  /** Whether this JVM was started for the contract. */
-  def inBrokenTlsJvm: Boolean = sys.props.get("jdk.tls.namedGroups").contains(NoSuchGroup)
-
   val runSeparately: String =
-    s"needs a JVM started with -Djdk.tls.namedGroups=$NoSuchGroup - the build runs it in one"
+    "needs a JVM whose TLS cannot start (jdk.tls.namedGroups naming a group no JDK has) - " +
+      "the build runs it in one (brokenTlsJvm in build.sbt)"
 
   // what the engines' exception says (TlsPreflight)
   private val ClearMessage = "TLS cannot start in this JVM"
@@ -48,39 +57,67 @@ object BrokenTlsContract {
 
   /** The problems found - empty when the engine behaves. */
   def problems(engineId: String): Seq[String] =
-    if (!tlsCannotStart)
-      Seq("TLS starts in this JVM - the contract needs one whose TLS cannot start")
+    if (!tlsCannotStart) Seq(s"TLS starts in this JVM - the contract $runSeparately")
     else
-      createEngine(engineId) match {
-        case Left(problem) =>
-          problem.toSeq // the engine cannot be created, with the cause named
-        case Right(engine) =>
-          try check(engine)
+      (createEngine(engineId), creationFails(engineId)) match {
+        case (Left(Some(problem)), _) => Seq(problem)
+        // the engine cannot be created, with the cause named - where that is expected
+        case (Left(None), true) => Nil
+        case (Left(None), false) =>
+          Seq(
+            "creating the engine fails (with the cause named) - expected of the sttp engine " +
+              "only, where TLS cannot even create an engine (Java 21+)"
+          )
+        case (Right(engine), expectedToFail) =>
+          val created =
+            if (expectedToFail)
+              Seq(
+                "the engine was created - expected a failure naming the cause (its " +
+                  "java.net.http backend sets up TLS when created on this Java)"
+              )
+            else Nil
+          try created ++ check(engine, engineId)
           finally
             try engine.close()
             catch { case NonFatal(_) => () }
       }
 
-  // the same in-memory ClientHello the engines' check builds - independently, so a broken
-  // check cannot make the contract pass in a JVM whose TLS works
-  private lazy val tlsCannotStart: Boolean =
+  /** Whether TLS cannot start in this JVM - what the contract needs. */
+  def tlsCannotStart: Boolean = tlsFailure.isDefined
+
+  // how TLS fails in this JVM: `true` when not even an engine can be created (Java 21+ reads
+  // the key exchange groups there), `false` when only the handshake fails (11 / 17); None
+  // when it starts. The same in-memory ClientHello the engines' check builds - independently,
+  // so a broken check cannot make the contract pass in a JVM whose TLS works
+  private lazy val tlsFailure: Option[Boolean] = {
+    var engineCreated = false
     try {
       val context = SSLContext.getInstance("TLS")
       context.init(Array.empty[KeyManager], Array.empty[TrustManager], null)
       val engine = context.createSSLEngine("contract.invalid", 443)
+      engineCreated = true
       engine.setUseClientMode(true)
       engine.wrap(
         ByteBuffer.allocate(0),
         ByteBuffer.allocate(engine.getSession.getPacketBufferSize)
       )
-      false
+      None
     } catch {
-      case _: LinkageError => true
-      case NonFatal(_)     => false
+      case _: LinkageError => Some(!engineCreated)
+      case NonFatal(_)     => None
     }
+  }
 
-  // a client that needs TLS on this Java (java.net.http's on Java 21) cannot be created: fine
-  // when the engine says why
+  private def noTlsEngine: Boolean = tlsFailure.contains(true)
+
+  // the documented behavior, per engine: sttp's own backend is a java.net.http client, created
+  // with the engine - and that client sets up TLS when created on Java 21+
+  private def creationFails(engineId: String): Boolean = noTlsEngine && engineId == "sttp"
+
+  // ... and http: java.net.http, pekko-http and Play WS's client set up TLS for http too, so
+  // http fails as clearly where no TLS engine can be created; Netty under zio-http does not
+  private def httpFails(engineId: String): Boolean = noTlsEngine && engineId != "zio-http"
+
   private def createEngine(engineId: String): Either[Option[String], WSClientEngine] =
     try Right(WSClientEngineRegistry(TransportSettings(), Some(engineId)))
     catch {
@@ -89,7 +126,10 @@ object BrokenTlsContract {
       case NonFatal(e)                  => Left(Some(s"creating the engine: ${describe(e)}"))
     }
 
-  private def check(engine: WSClientEngine): Seq[String] = {
+  private def check(
+    engine: WSClientEngine,
+    engineId: String
+  ): Seq[String] = {
     implicit val ec: ExecutionContext = ExecutionContext.global
 
     val https = withSilentServer {
@@ -124,14 +164,43 @@ object BrokenTlsContract {
               else Some(s"$what: failed without naming the cause - ${describe(e)}")
           }
         }
+        // the failure is offered to the site's recovery, as any failure of a request is - the
+        // same on every engine, multipart included
+        val recovering = site.copy(recoverErrors = Some(_ => {
+          case e if namesCause(e) =>
+            SimpleRichResponse(None, StatusData(599, "recovered"), Map.empty)
+        }))
+        val recoveries = Seq[(String, () => Future[RichResponse])](
+          "https GET" -> (() => engine.execGETRich(recovering, "ping")),
+          "https POST" -> (() =>
+            engine
+              .execPOSTRich(recovering, "ping", bodyParams = Seq("a" -> Some(JsString("b"))))
+          ),
+          "https multipart POST" -> (() =>
+            engine.execPOSTMultipartRich(
+              recovering,
+              "ping",
+              bodyParams = Seq("a" -> Some("b"))
+            )
+          )
+        ).flatMap { case (what, request) =>
+          outcome(what)(request()) match {
+            case Left(problem)                                           => Some(problem)
+            case Right(Success(response)) if response.status.code == 599 => None
+            case Right(result) =>
+              Some(s"$what: the failure was not offered to the site's recoverErrors - $result")
+          }
+        }
+
         val connected = connections()
-        failures ++
+        failures ++ recoveries ++
           (if (connected > 0) Seq(s"https: $connected connection(s) opened, expected none")
            else Nil)
     }
 
-    // after the https failures: an http request is served, unless the HTTP client itself
-    // needs TLS on this Java - then it fails as clearly
+    // after the https failures: an http request is served, unless the engine's HTTP client
+    // needs TLS on this Java (httpFails) - then it fails as clearly. Either way exactly as
+    // documented: the other outcome is a regression
     val http = TestServers.withServer(
       "/ping" -> { (exchange: HttpExchange) =>
         TestServers.respond(exchange, 200, """{"ok":true}""")
@@ -141,10 +210,22 @@ object BrokenTlsContract {
         engine.execGETRich(SiteBinding(s"http://localhost:$port"), "ping")
       ) match {
         case Left(problem) => Some(problem)
-        case Right(Success(response: RichResponse)) if response.status.code == 200 => None
+        case Right(Success(response: RichResponse)) if response.status.code == 200 =>
+          if (httpFails(engineId))
+            Some(
+              "http GET: served - expected a failure naming the cause (this engine's HTTP " +
+                "client sets up TLS for http too on this Java)"
+            )
+          else None
         case Right(Success(response)) => Some(s"http GET: unexpected response $response")
         case Right(Failure(e)) =>
-          if (namesCause(e)) None else Some(s"http GET: failed - ${describe(e)}")
+          if (!namesCause(e)) Some(s"http GET: failed - ${describe(e)}")
+          else if (!httpFails(engineId))
+            Some(
+              "http GET: failed (with the cause named) - expected a response: http needs no " +
+                s"TLS on this engine and Java - ${describe(e)}"
+            )
+          else None
       }
     }
 
@@ -152,7 +233,7 @@ object BrokenTlsContract {
   }
 
   // the future's result, or what went wrong getting it
-  private def outcome[T](
+  private[testkit] def outcome[T](
     what: String
   )(
     start: => Future[T]
@@ -175,7 +256,7 @@ object BrokenTlsContract {
     e.isInstanceOf[CequenceWSException] &&
       Option(e.getMessage).exists(_.contains(ClearMessage))
 
-  private def describe(e: Throwable): String =
+  private[testkit] def describe(e: Throwable): String =
     Iterator
       .iterate(e)(_.getCause)
       .takeWhile(_ != null)
@@ -184,23 +265,41 @@ object BrokenTlsContract {
       .mkString(" <- ")
 
   // a server that accepts connections and never answers - counting them: an https request must
-  // fail before it connects
+  // fail before it connects. The count is taken through a marker connection of the counter's
+  // own: the server accepts in the order of arrival, so once the marker is accepted, every
+  // connection opened before is too (a count read at once could miss the last one)
   private def withSilentServer[T](test: (Int, () => Int) => T): T = {
     val server = new ServerSocket(0)
-    val accepted = new AtomicInteger
     val sockets = new ConcurrentLinkedQueue[Socket]
     val thread = new Thread(new Runnable {
       override def run(): Unit =
         try
           while (true) {
             sockets.add(server.accept())
-            accepted.incrementAndGet()
+            ()
           }
         catch { case _: IOException => () }
     })
     thread.setDaemon(true)
     thread.start()
-    try test(server.getLocalPort, () => accepted.get)
+
+    def connections(): Int = {
+      val marker = new Socket("localhost", server.getLocalPort)
+      try {
+        def others: Option[Int] = {
+          val accepted = sockets.toArray(Array.empty[Socket])
+          if (accepted.exists(_.getPort == marker.getLocalPort)) Some(accepted.length - 1)
+          else None
+        }
+        val deadline = System.nanoTime() + 10.seconds.toNanos
+        while (others.isEmpty && System.nanoTime() < deadline) Thread.sleep(5)
+        others.getOrElse(
+          throw new IllegalStateException("the silent server did not accept a connection")
+        )
+      } finally marker.close()
+    }
+
+    try test(server.getLocalPort, () => connections())
     finally {
       server.close()
       sockets.forEach { socket =>
