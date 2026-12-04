@@ -413,7 +413,7 @@ on any published class whose class file targets a Java newer than 11 (major > 55
 built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ API, used by
 `LogServiceAdapter`) for Java 17 - `javacOptions ++= Seq("--release", "11")` (build.sbt,
 `inThisBuild`) pins it; Scala classes target Java 8. Run both staged checks before
-`sonatypeBundleRelease`. MiMa's previous artifacts are the exact 1.3.0 module x Scala matrix
+`sonatypeBundleRelease`. MiMa's previous artifacts are the exact 1.3.1 module x Scala matrix
 (`publishedInPrevious`); the 3.2 line (`scala32Line`) is a fixed set.
 
 ## Testing
@@ -429,7 +429,7 @@ built on JDK 17 and shipped core's one Java class (`StackWalkerUtil`, Java 9+ AP
   in build.sbt), configured by the shared `test-resources/logback-test.xml`
 - CI: `.github/workflows/ci.yml` runs `sbt +scalafmtCheckAll scalafmtSbtCheck` (with `+` since
   1.3.0: a `scala-3` source directory is checked only under Scala 3), `sbt +test`,
-  `sbt +mimaReportBinaryIssues` (against 1.3.0, see `project/ReleaseChecks.scala`) and
+  `sbt +mimaReportBinaryIssues` (against 1.3.1, see `project/ReleaseChecks.scala`) and
   `sbt +tastyCheck +classVersionCheck` on Java 17 (releases are built on 17 too): nothing but
   `classVersionCheck` catches a class Java 11 cannot load. A second job (`newest-jdk`, since
   1.3.1) runs `sbt +Test/compile` and `sbt test` (Scala 2.13) on JDK 25 (the LTS) and the newest
