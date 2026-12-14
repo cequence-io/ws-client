@@ -254,6 +254,18 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       finally engine.close()
     }
 
+    "honor the rich-request contract (any method and body, status and headers first)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            io.cequence.wsclient.testkit.RichRequestContract.expectedStreaming
+          ) shouldBe empty
+      finally engine.close()
+    }
+
     "speak the configured HTTP version" in {
       // java.net.http defaults to HTTP/2: over plain http it offers an h2c upgrade
       def upgradeHeaderSent(settings: TransportSettings): Boolean = {

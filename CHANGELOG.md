@@ -4,7 +4,51 @@ Release notes of ws-client, newest first. **Behavior change** marks what existin
 Use one version for all ws-client artifacts on a classpath (see
 [Compatibility and upgrading](docs/compatibility.md)).
 
-## 1.3.2 (unreleased)
+## 1.4.0 (unreleased)
+
+**New**
+
+- **Any method, any body:** `execRich` / `execRichCall` send a request with any of `GET`,
+  `POST`, `PUT`, `PATCH` and `DELETE` and any `RequestBody` - `Json` (any JSON value), `Text`
+  (a string sent as its UTF-8 bytes, unchanged: JSON rendered by another library, a signed
+  payload), `Binary`, or `Empty`. A `DELETE` can carry a body, and a `PATCH` a JSON array. A
+  caller's `Content-Type` wins over the body's default. On every engine and on
+  `WSClientWithEngineBase`. On the engine, `execPATCHBodyRich` / `execPATCHBodyRichCall` join
+  `execPOSTBodyRich` / `execPUTBodyRich`. See [Any method, any body](docs/sites-and-requests.md#any-method-any-body).
+- **Status and headers first:** `execStreamRichCall` / `execStreamRich` complete as soon as
+  the response head arrived, with a `RichStreamResponse` - status, headers (`header(name)`,
+  case-insensitive), and the body as a single-run stream for an acceptable status (by default
+  any 2xx; a 404 can be one); for any other status the start of the body is in
+  `status.message`. Cancelling the call before the head aborts the request; on `zio-http` it is
+  native ZIO. A failure before the head goes through the site's `recoverErrors`, as for
+  `execRich`. Streamed by `jdk`, `zio-http`, `pekko-http` and the Play stream engines; on any
+  other engine the response is read whole first. See
+  [Status and headers first](docs/streaming.md#status-and-headers-first-execstreamrichcall).
+- **At most N bytes:** `runToBytesPrefix(maxBytes)` / `runToBytesPrefixCall` on a byte stream
+  collect at most `maxBytes` and mark the result `truncated` when there was more (the stream is
+  cancelled then) - for untrusted bodies, where `runToBytes` would fail.
+- `WSClientEngine.execRich` has a default for engines from elsewhere: it sends what the
+  method-specific calls can express and fails anything else as unsupported. An engine with
+  output streaming from elsewhere serves `execStreamRichCall` buffered (through `execRichCall`)
+  until it implements `responsePartStream`.
+
+**Fixes**
+
+- `sttp`: a JSON body (`execPOSTBodyRich`, `execPUTBodyRich`, `execPATCHRich`) no longer
+  replaces a `Content-Type` the caller sent (e.g. `application/merge-patch+json`) - the caller's
+  wins, as on the other engines.
+- **Behavior change** `pekko-http`: the headers of a `RichResponse` include `Content-Type` and
+  `Content-Length` (pekko-http keeps them on the entity), as on the other engines.
+- `jdk`: cancelling a raw or JSON stream before the response head arrived now cancels the
+  request (on Java 16+ the exchange is aborted at once); before, the request ran on until the
+  head arrived.
+
+**Performance**
+
+- `zio-http`: a body chunk reaches a non-ZIO consumer without a copy; a raw stream's chunks
+  pass through no per-chunk step.
+- `runToBytes` / `runToBytesPrefix` never allocate more than their limit, and a body that fills
+  the limit exactly is not copied again.
 
 ## 1.3.1 (2026-12-04) - post-quantum TLS
 

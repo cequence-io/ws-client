@@ -287,6 +287,146 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
       acceptableStatusCodes
     )
 
+  ///////////////////////
+  // ANY METHOD / BODY //
+  ///////////////////////
+
+  /**
+   * A request with any of the methods GET, POST, PUT, PATCH and DELETE and any
+   * [[io.cequence.wsclient.domain.RequestBody]] - JSON of any kind, text sent byte for byte,
+   * bytes, or none (since 1.4.0). See `WSClientEngine.execRich`.
+   */
+  def execRich(
+    endPoint: PEP,
+    method: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(PT, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    engine.execRich(
+      site,
+      method,
+      endPoint.toString,
+      endPointParam,
+      paramTuplesToStrings(params),
+      body,
+      extraHeaders,
+      acceptableStatusCodes
+    )
+
+  /** [[execRich]] as a call (since 1.4.0) - the engine's own with `nativeCalls`. */
+  def execRichCall(
+    endPoint: PEP,
+    method: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(PT, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): AsyncCall[RichResponse] =
+    if (nativeCalls)
+      AsyncCall.defer(
+        engine.execRichCall(
+          site,
+          method,
+          endPoint.toString,
+          endPointParam,
+          paramTuplesToStrings(params),
+          body,
+          extraHeaders,
+          acceptableStatusCodes
+        )
+      )
+    else
+      AsyncCall.future(
+        execRich(
+          endPoint,
+          method,
+          endPointParam,
+          params,
+          body,
+          extraHeaders,
+          acceptableStatusCodes
+        )
+      )
+
+  /**
+   * A request as [[execRich]] sends it, completing with the status and headers before the body
+   * is read (since 1.4.0) - see `WSClientOutputStreamCore.execStreamRichCall`; by default any
+   * 2xx status is acceptable, as on the other streams. On an engine with output streaming the
+   * request goes to the engine's stream (this service's own `execXRich` overrides do not apply
+   * to it, as to the downloads). On an engine without (sttp, the Play engines without streams)
+   * it is this service's [[execRichCall]], read whole: the body is then one chunk, and for a
+   * status that is not acceptable `status.message` holds the start of the body, as on a
+   * streaming engine.
+   */
+  def execStreamRichCall(
+    endPoint: PEP,
+    method: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(PT, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = 200 to 299
+  ): AsyncCall[RichStreamResponse] =
+    engine match {
+      case streaming: WSClientOutputStreamCore =>
+        AsyncCall.defer(
+          streaming.execStreamRichCall(
+            site,
+            method,
+            endPoint.toString,
+            endPointParam,
+            paramTuplesToStrings(params),
+            body,
+            extraHeaders,
+            acceptableStatusCodes
+          )
+        )
+      case _ =>
+        val acceptable = acceptableStatusCodes.toSet
+        // the site's recoverErrors: applied by execRich
+        RichStreamResponses.fromParts(
+          () =>
+            AsyncStream.unwrapCall(
+              execRichCall(
+                endPoint,
+                method,
+                endPointParam,
+                params,
+                body,
+                extraHeaders,
+                RichStreamResponses.AnyStatus
+              ).map(RichStreamResponses.buffered(_, acceptable))
+            ),
+          acceptable,
+          recover = None,
+          owner = engine.getClass.getSimpleName
+        )
+    }
+
+  /** [[execStreamRichCall]], run (since 1.4.0). */
+  def execStreamRich(
+    endPoint: PEP,
+    method: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(PT, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = 200 to 299
+  ): Future[RichStreamResponse] =
+    execStreamRichCall(
+      endPoint,
+      method,
+      endPointParam,
+      params,
+      body,
+      extraHeaders,
+      acceptableStatusCodes
+    ).toFuture
+
   ///////////
   // CALLS //
   ///////////
@@ -995,7 +1135,7 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
   // the download methods, normalized once (the wire method is the same on every engine)
   private def downloadMethod(method: String): Either[CequenceWSException, String] =
     method.toUpperCase(java.util.Locale.ROOT) match {
-      case m @ ("GET" | "POST" | "PUT" | "PATCH" | "DELETE") => Right(m)
+      case m if WSClientEngine.RequestMethods.contains(m) => Right(m)
       case other =>
         Left(new CequenceWSException(s"Unsupported download method: $other"))
     }

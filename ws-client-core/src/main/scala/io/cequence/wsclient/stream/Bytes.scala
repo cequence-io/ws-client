@@ -199,7 +199,7 @@ object Bytes {
         )
       else
         stream
-          .runFoldCall(new Builder)(
+          .runFoldCall(new Builder(maxBytes))(
             (
               builder,
               chunk
@@ -213,13 +213,59 @@ object Bytes {
           )
           .map(_.result())
 
+    /**
+     * Runs the stream and collects at most its first `maxBytes` bytes (since 1.4.0): once more
+     * arrived, the stream is cancelled (a response's request is aborted) and the result is
+     * marked `truncated` - unlike [[runToBytes]], which fails. For an untrusted response body
+     * whose start is enough. A negative `maxBytes` fails with an `IllegalArgumentException`.
+     */
+    def runToBytesPrefix(
+      maxBytes: Long
+    )(
+      implicit ec: scala.concurrent.ExecutionContext
+    ): scala.concurrent.Future[Prefix] =
+      if (maxBytes < 0)
+        scala.concurrent.Future.failed(
+          new IllegalArgumentException(s"maxBytes must not be negative: $maxBytes")
+        )
+      else
+        prefix(maxBytes).runHead
+
+    /** As [[runToBytesPrefix]], a call: per run, the stream is read (natively on ZIO). */
+    def runToBytesPrefixCall(
+      maxBytes: Long
+    ): AsyncCall[Prefix] =
+      if (maxBytes < 0)
+        AsyncCall.failed(
+          new IllegalArgumentException(s"maxBytes must not be negative: $maxBytes")
+        )
+      else
+        prefix(maxBytes).runToSeqCall.map(_.head)
+
+    // one element: the prefix - emitted (and the upstream cancelled) as soon as a byte beyond
+    // `maxBytes` arrived, else at the end
+    private def prefix(maxBytes: Long): AsyncStream[Prefix] =
+      stream.stateful(() => new Builder(maxBytes))(
+        (
+          builder,
+          chunk
+        ) =>
+          if (builder.length.toLong + chunk.length > maxBytes) {
+            builder += chunk.take((maxBytes - builder.length).toInt)
+            AsyncStream
+              .Step(builder, Prefix(builder.result(), truncated = true) :: Nil, stop = true)
+          } else
+            AsyncStream.Step(builder += chunk),
+        builder => Prefix(builder.result(), truncated = false) :: Nil
+      )
+
     private def collect(
       maxBytes: Long
     )(
       implicit ec: scala.concurrent.ExecutionContext
     ): scala.concurrent.Future[Bytes] =
       stream
-        .stateful(() => new Builder)(
+        .stateful(() => new Builder(maxBytes))(
           (
             builder,
             chunk
@@ -234,6 +280,15 @@ object Bytes {
         )
         .runHead
   }
+
+  /**
+   * The start of a byte stream (`runToBytesPrefix`): at most the requested number of bytes;
+   * `truncated` when the stream had more.
+   */
+  final case class Prefix(
+    bytes: Bytes,
+    truncated: Boolean
+  )
 
   val empty: Bytes = new Bytes(Array.emptyByteArray, 0, 0)
 
@@ -272,14 +327,20 @@ object Bytes {
   def utf8(s: String): Bytes = unsafeWrap(s.getBytes(StandardCharsets.UTF_8))
 
   def concat(parts: Seq[Bytes]): Bytes = {
-    val builder = new Builder
+    val builder = new Builder(parts.foldLeft(0L)(_ + _.length))
     parts.foreach(builder += _)
     builder.result()
   }
 
   /** Accumulates `Bytes` into one (amortized linear). */
-  final class Builder {
-    private var buffer = new Array[Byte](64)
+  final class Builder private[stream] (capacityLimit: Long) {
+
+    def this() = this(Int.MaxValue - 8L)
+
+    // the buffer never grows beyond the most bytes the builder is to take (a capped read's
+    // limit), and a builder filled up to it hands its buffer over without a copy
+    private val limit = math.min(math.max(capacityLimit, 0L), Int.MaxValue - 8L)
+    private var buffer = new Array[Byte](math.min(64L, limit).toInt)
     private var size = 0
 
     def +=(b: Bytes): this.type = {
@@ -305,7 +366,7 @@ object Bytes {
           throw new IllegalStateException(
             s"Bytes.Builder: $needed bytes exceed the array limit"
           )
-        val grown = math.max(needed, math.min(buffer.length.toLong * 2, Int.MaxValue - 8L))
+        val grown = math.max(needed, math.min(buffer.length.toLong * 2, limit))
         buffer = java.util.Arrays.copyOf(buffer, grown.toInt)
       }
   }

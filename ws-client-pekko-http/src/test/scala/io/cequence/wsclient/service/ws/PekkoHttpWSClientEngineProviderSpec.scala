@@ -175,6 +175,18 @@ class PekkoHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "honor the rich-request contract (any method and body, status and headers first)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            io.cequence.wsclient.testkit.RichRequestContract.expectedStreaming
+          ) shouldBe empty
+      finally engine.close()
+    }
+
     "honor the AsyncStream contract (cold, framing, cancel, downloads, wire format)" in {
       val engine =
         WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))

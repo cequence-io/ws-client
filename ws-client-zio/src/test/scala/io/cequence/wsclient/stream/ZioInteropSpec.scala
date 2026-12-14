@@ -29,6 +29,16 @@ class ZioInteropSpec extends AnyWordSpec with Matchers with ZioTestSupport {
       stream.toAsyncStream.toZStream should be theSameInstanceAs stream
     }
 
+    "share an array-backed chunk's bytes, and copy any other chunk" in {
+      val array = Array[Byte](1, 2, 3, 4)
+      val shared = ZioCompiler.FromChunk(zio.Chunk.fromArray(array).drop(1).take(2))
+      shared.toArray.toSeq shouldBe Seq[Byte](2, 3)
+      val whole = ZioCompiler.FromChunk(zio.Chunk.fromArray(array))
+      whole.unsafeArray should be theSameInstanceAs array
+      val concatenated = zio.Chunk.fromArray(array) ++ zio.Chunk.fromArray(Array[Byte](5))
+      ZioCompiler.FromChunk(concatenated).toArray.toSeq shouldBe Seq[Byte](1, 2, 3, 4, 5)
+    }
+
     "run operators on a native leaf natively - no bridge" in {
       val stream = ZStream
         .range(1, 11)

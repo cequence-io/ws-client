@@ -11,7 +11,8 @@ import io.cequence.wsclient.stream.{
   BoundedBodyReader,
   DeferredPublisher,
   ErrorMappedPublisher,
-  FuturePublisher,
+  AsyncStream,
+  Bytes,
   StreamTransformers,
   TransformPublisher
 }
@@ -170,13 +171,13 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
-    execWithJsonBody(
+    execWithBody(
       site,
       "POST",
       endPoint,
       endPointParam,
       params,
-      body,
+      RequestBody.Json(body),
       extraHeaders,
       acceptableStatusCodes
     )
@@ -283,13 +284,13 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
-    execWithJsonBody(
+    execWithBody(
       site,
       "PATCH",
       endPoint,
       endPointParam,
       params,
-      toJsBodyObject(bodyParams),
+      RequestBody.Json(toJsBodyObject(bodyParams)),
       extraHeaders,
       acceptableStatusCodes
     )
@@ -326,13 +327,13 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
-    execWithJsonBody(
+    execWithBody(
       site,
       "PUT",
       endPoint,
       endPointParam,
       params,
-      body,
+      RequestBody.Json(body),
       extraHeaders,
       acceptableStatusCodes
     )
@@ -435,76 +436,148 @@ final class JdkWSClientEngine private[ws] (
   ): java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer] =
     // deferred: the request fires only when the first subscriber arrives (cold publisher),
     // mirroring the blueprint laziness of the Source-typed engines
-    // a LinkageError as on the Future path (execRequest): the publisher reports exceptions only
     new DeferredPublisher(() =>
       withoutLinkageError {
-        val builder = requestBuilder(
-          site,
-          endPoint,
-          endPointParam,
-          params,
-          extraHeaders,
-          defaultContentType = if (bodyParams.nonEmpty) Some("application/json") else None
-        )
-
-        val request =
-          if (bodyParams.nonEmpty)
-            builder.method(
-              method,
-              BodyPublishers.ofString(renderJsonBody(toJsBodyObject(bodyParams)))
-            )
-          else
-            builder.method(method, BodyPublishers.noBody())
-
-        type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
+        val body =
+          if (bodyParams.nonEmpty) RequestBody.Json(toJsBodyObject(bodyParams))
+          else RequestBody.Empty
         val label = serviceAndEndpoint(site, Some(endPoint))
 
-        // never expose an error page as stream data: a non-2xx status fails the stream with a
-        // bounded diagnostic
-        val bodyPublisher =
-          client
-            .sendAsync(request.build(), BodyHandlers.ofPublisher())
-            .thenCompose[Body](
-              new java.util.function.Function[HttpResponse[Body], CompletionStage[Body]] {
-                override def apply(response: HttpResponse[Body]): CompletionStage[Body] =
-                  if (response.statusCode() / 100 == 2)
-                    CompletableFuture.completedFuture(response.body())
-                  else
-                    BoundedBodyReader
-                      .utf8(
-                        new TransformPublisher(
-                          response.body(),
-                          () => new StreamTransformers.ByteBufferListFlatten
-                        ),
-                        EngineSupport.MaxErrorBodyBytes,
-                        errorBodyReadTimeoutMs
-                      )
-                      .thenCompose[Body](
-                        new java.util.function.Function[String, CompletionStage[Body]] {
-                          override def apply(errorBody: String): CompletionStage[Body] =
-                            CompletableFuture.failedFuture[Body](
-                              EngineSupport
-                                .streamStatusException(label, response.statusCode(), errorBody)
-                            )
-                        }
-                      )
-              }
-            )
-
         new ErrorMappedPublisher(
-          new TransformPublisher(
-            // nothing bounds a stream's body after the headers but this idle timeout
-            new IdleTimeoutPublisher(
-              new FuturePublisher(bodyPublisher),
-              streamIdleTimeoutMs,
-              s"no stream data received for $streamIdleTimeoutMs ms"
-            ),
-            () => new StreamTransformers.ByteBufferListFlatten
-          ),
+          sendForStream[java.nio.ByteBuffer](
+            streamRequest(site, method, endPoint, endPointParam, params, body, extraHeaders),
+            _ / 100 == 2
+          ) {
+            (
+              head,
+              bytes
+            ) =>
+              head.errorBody match {
+                case None => CompletableFuture.completedFuture(bytes)
+                // never expose an error page as stream data
+                case Some(errorBody) =>
+                  CompletableFuture.failedFuture(
+                    EngineSupport.streamStatusException(label, head.code, errorBody)
+                  )
+              }
+          },
           mapStreamError(site, endPoint)
         )
       }
     )
+
+  // the response's head first, then its body (`execStreamRichCall`) - as the raw stream
+  override protected[wsclient] def responsePartStream(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)],
+    acceptable: Int => Boolean
+  ): AsyncStream[ResponsePart] =
+    AsyncStream.fromPublisher[ResponsePart](() =>
+      new DeferredPublisher[ResponsePart](() =>
+        withoutLinkageError {
+          new ErrorMappedPublisher[ResponsePart](
+            sendForStream[ResponsePart](
+              streamRequest(site, method, endPoint, endPointParam, params, body, extraHeaders),
+              acceptable
+            ) {
+              (
+                head,
+                bytes
+              ) =>
+                CompletableFuture
+                  .completedFuture[java.util.concurrent.Flow.Publisher[ResponsePart]](
+                    new HeadFirstPublisher[ResponsePart, java.nio.ByteBuffer](
+                      head,
+                      bytes,
+                      buffer => ResponseChunk(Bytes.fromByteBuffer(buffer))
+                    )
+                  )
+            },
+            mapStreamError(site, endPoint)
+          )
+        }
+      )
+    )
+
+  private def streamRequest(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)]
+  ): HttpRequest =
+    requestBuilder(
+      site,
+      endPoint,
+      endPointParam,
+      params,
+      extraHeaders,
+      defaultContentType = body.contentType
+    ).method(method, bodyPublisher(body)).build()
+
+  // sends a streaming request; its publisher is what `publisher` makes of the response's head
+  // and body, once the status and headers arrived. For an acceptable status the body is the
+  // response's (nothing bounds it after the head but the idle timeout); for any other the head
+  // carries a bounded diagnostic of the body and the body is empty. Only the failures of the
+  // request that was sent come through the publisher (a request that cannot be built throws:
+  // the caller's DeferredPublisher signals that exception itself). A cancel before the head
+  // cancels the exchange (aborted on Java 16+); after it, the body
+  private def sendForStream[T](
+    request: HttpRequest,
+    acceptable: Int => Boolean
+  )(
+    publisher: (
+      ResponseHead,
+      java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer]
+    ) => CompletionStage[java.util.concurrent.Flow.Publisher[T]]
+  ): java.util.concurrent.Flow.Publisher[T] = {
+    type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
+    type Published = java.util.concurrent.Flow.Publisher[T]
+
+    val sent = client.sendAsync(request, BodyHandlers.ofPublisher())
+    val published = sent.thenCompose[Published](
+      new java.util.function.Function[HttpResponse[Body], CompletionStage[Published]] {
+        override def apply(response: HttpResponse[Body]): CompletionStage[Published] = {
+          val head = ResponseHead(response.statusCode(), headersToMap(response), None)
+          val bytes = new TransformPublisher(
+            response.body(),
+            () => new StreamTransformers.ByteBufferListFlatten
+          )
+
+          if (acceptable(head.code))
+            publisher(
+              head,
+              new IdleTimeoutPublisher(
+                bytes,
+                streamIdleTimeoutMs,
+                s"no stream data received for $streamIdleTimeoutMs ms"
+              )
+            )
+          else
+            BoundedBodyReader
+              .utf8(bytes, EngineSupport.MaxErrorBodyBytes, errorBodyReadTimeoutMs)
+              .thenCompose[Published](
+                new java.util.function.Function[String, CompletionStage[Published]] {
+                  override def apply(errorBody: String): CompletionStage[Published] =
+                    publisher(
+                      head.copy(errorBody = Some(errorBody)),
+                      HeadFirstPublisher.empty[java.nio.ByteBuffer]
+                    )
+                }
+              )
+        }
+      }
+    )
+
+    new CancellableFuturePublisher[T](published, () => { sent.cancel(true); () })
+  }
 
   // the stream path's form of execRequest's LinkageError case: an exception instead, which the
   // publisher signals - the error itself would escape it, and the subscriber never hear
@@ -556,13 +629,47 @@ final class JdkWSClientEngine private[ws] (
   // Aux //
   /////////
 
-  private def execWithJsonBody(
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      execWithBody(
+        site,
+        m,
+        endPoint,
+        endPointParam,
+        params,
+        body,
+        extraHeaders,
+        acceptableStatusCodes
+      )
+    }
+
+  // JSON rendered as every JSON body; text and bytes unchanged
+  private def bodyPublisher(body: RequestBody): HttpRequest.BodyPublisher = body match {
+    case RequestBody.Empty         => BodyPublishers.noBody()
+    case RequestBody.Json(json)    => BodyPublishers.ofString(renderJsonBody(json))
+    case RequestBody.Text(text, _) => BodyPublishers.ofString(text) // UTF-8
+    case RequestBody.Binary(data, _) =>
+      BodyPublishers.ofByteArray(data.unsafeArray, data.unsafeOffset, data.length)
+  }
+
+  // a request with a body of any kind (the JSON calls send RequestBody.Json), its type sent
+  // unless the caller sent one
+  private def execWithBody(
     site: SiteBinding,
     method: String,
     endPoint: String,
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
-    body: JsValue,
+    body: RequestBody,
     extraHeaders: Seq[(String, String)],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] = {
@@ -572,8 +679,8 @@ final class JdkWSClientEngine private[ws] (
       endPointParam,
       params,
       extraHeaders,
-      defaultContentType = Some("application/json")
-    ).method(method, BodyPublishers.ofString(renderJsonBody(body)))
+      defaultContentType = body.contentType
+    ).method(method, bodyPublisher(body))
 
     execRequest(site, request, Some(endPoint), acceptableStatusCodes)
   }

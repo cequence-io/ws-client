@@ -89,6 +89,79 @@ ends the stream, and a frame longer than `maxFrameLength` fails it with a
 `CequenceWSFrameTooLongException`. The frame delimiter is `\n\n` by default; servers that
 terminate events with `\r\n\r\n` need the `framingDelimiter` argument.
 
+## Status and headers first: `execStreamRichCall`
+
+The streams above fail on a non-2xx status and never show the response headers. Some protocols
+need both before the body is read: a request answered with either JSON or an event stream,
+depending on the response's `Content-Type`; a session id sent back in a header (as in MCP's
+Streamable HTTP); a 404 that is an answer, not a failure. `execStreamRichCall` (since 1.4.0)
+sends a request as `execRich` does (any method, any `RequestBody`) and completes **as soon as
+the status and headers arrived** with a `RichStreamResponse`:
+
+- `status` and `headers` (`header(name)` / `headerValues(name)` compare names
+  case-insensitively);
+- `body`: for a status in `acceptableStatusCodes` (by default any 2xx, as on the streams above),
+  the body as received (binary-safe); for any other, `None`, and `status.message` holds the
+  start of the body, decoded as UTF-8 (at most 4 KiB, read within 10 s), where a `RichResponse`
+  holds all of it.
+
+```scala
+import io.cequence.wsclient.stream.ZioInterop._
+
+engine
+  .execStreamRichCall(site, "POST", "mcp", body = RequestBody.jsonText(request),
+    extraHeaders = Seq("Accept" -> "application/json, text/event-stream"),
+    acceptableStatusCodes = Seq(200, 202, 404))
+  .toZIO
+  .flatMap { response =>
+    val session = response.header("Mcp-Session-Id")
+    (response.header("Content-Type"), response.body) match {
+      case (Some(t), Some(body)) if t.startsWith("text/event-stream") =>
+        // JSON events, framed as execJsonStream frames them
+        body.via(JsonStreamPipes.jsonFrames()).toZStream.runCollect
+      case (_, Some(body)) =>
+        body.runToBytesCall(1024 * 1024).toZIO.map(bytes => Chunk(Json.parse(bytes.toArray)))
+      case (_, None) =>
+        ZIO.fail(new SessionExpired(response.status)) // e.g. 404: start a new session
+    }
+  }
+```
+
+- **The body is single-run.** Run it to its end, cancel its run, or `discard()` a body you
+  will not read (it is started and cancelled at once, which aborts the request): an abandoned
+  body holds its connection until the server or an idle timeout closes it. A second run fails.
+- **Cancelling** the call before the head arrived aborts the request (on `jdk`: on Java 16+;
+  Java 11 aborts it once the head arrived). On `zio-http` the call and the body are native ZIO
+  (`toZIO`, `toZStream`, `toZByteStream`: no bridge); on the Akka / Pekko engines the body is
+  the engine's own `Source`.
+- **Time:** the wait for the head is bounded by the engine's request timeout, the body as on the
+  engine's other streams (the gaps between chunks). To bound the wait for the head tighter on
+  one call, time the call out with an `onLate` that discards a response arriving at the very
+  instant of the limit (a plain `timeout` may drop it unread, holding its request open):
+
+  ```scala
+  call.timeout(10.seconds, new TimeoutException("no head"),
+    onLate = _.foreach(_.discard()), onUnscheduled = _ => ())
+  ```
+
+  Bound the body's run on its own (on ZIO, e.g. `toZStream.timeoutFail(...)(d)` per event). No
+  engine copy is needed for a different timeout.
+- **Failures** before the head (no connection, no head within the request timeout) go through
+  the site's `recoverErrors`, as for `execRich` - a recovered response comes back buffered.
+  Failures of the body carry the Cequence exception taxonomy, as the engine's other streams. A
+  request that cannot be built fails with that exception itself.
+- **Engines:** `jdk`, `zio-http`, `pekko-http` and the Play stream engines stream it. A service on
+  `WSClientWithEngineBase` has `execStreamRichCall` / `execStreamRich` on any engine. On a
+  streaming engine the request goes to the engine's stream, so the service's own `execXRich`
+  overrides do not apply to it (as to the downloads). On an engine without output streaming
+  (`sttp`, the Play engines without streams) it is the service's `execRichCall`, read whole: the
+  body is then one chunk (still single-run), and `status.message` is bounded as above.
+
+**At most N bytes of an untrusted body:** `body.runToBytesPrefix(maxBytes)` (or
+`runToBytesPrefixCall`) collects at most `maxBytes` and marks the result `truncated` when the
+body had more - the stream is cancelled then, which aborts the request. `runToBytes(maxBytes)`
+fails instead.
+
 ## Backend-neutral streaming: `AsyncStream`
 
 Since 1.2.0 every streaming engine returns its SSE / JSON and raw byte streams also as an

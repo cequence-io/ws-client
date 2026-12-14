@@ -671,6 +671,58 @@ final class ZioHttpWSClientEngine private[ws] (
       fileBody(file)
     )
 
+  ///////////////////////
+  // Any method / body //
+  ///////////////////////
+
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      execRequest(
+        site,
+        Method.fromString(m),
+        endPoint,
+        endPointParam,
+        params,
+        extraHeaders,
+        acceptableStatusCodes,
+        requestBody(body),
+        defaultContentType(body)
+      )
+    }
+
+  override def execRichCall(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): AsyncCall[RichResponse] =
+    WSClientEngine.withRequestMethodCall(method, body) { m =>
+      requestCall(
+        site,
+        Method.fromString(m),
+        endPoint,
+        endPointParam,
+        params,
+        extraHeaders,
+        acceptableStatusCodes,
+        requestBody(body),
+        defaultContentType(body)
+      )
+    }
+
   ////////////////////////
   // Streaming (output) //
   ////////////////////////
@@ -796,8 +848,48 @@ final class ZioHttpWSClientEngine private[ws] (
       runtime
     )
 
-  // the response body as received, once the status was checked; built per call - the request
-  // context, the body and the request itself are evaluated when the stream runs
+  // the response's head, then its parts, as a NATIVE ZIO leaf (`execStreamRichCall`)
+  override protected[wsclient] def responsePartStream(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)],
+    acceptable: Int => Boolean
+  ): AsyncStream[ResponsePart] =
+    ZioInterop.engineLeaf(
+      ZStream
+        .unwrapScoped[Any](
+          streamedResponse(
+            site,
+            Method.fromString(method),
+            endPoint,
+            endPointParam,
+            params,
+            extraHeaders,
+            requestBody(body),
+            defaultContentType(body),
+            acceptable
+          ).map { case (head, chunks) =>
+            ZStream.succeed[ResponsePart](head) ++
+              chunks.map(chunk => ResponseChunk(ZioCompiler.FromChunk(chunk)))
+          }
+        )
+        .mapErrorCause(cause =>
+          ZioCompiler.failureOf(cause).fold(cause) {
+            // a request that cannot be built: that exception itself
+            case unbuilt: ZioHttpWSClientEngine.UnbuiltRequest => Cause.fail(unbuilt.getCause)
+            case error => Cause.fail(mapStreamError(site, endPoint)(error))
+          }
+        ),
+      runtime
+    )
+
+  // the response body as received, once the status was checked (2xx, else a structured
+  // failure); built per call - the request context, the body and the request itself are
+  // evaluated when the stream runs
   private def bodyChunks(
     site: SiteBinding,
     endPoint: String,
@@ -810,42 +902,92 @@ final class ZioHttpWSClientEngine private[ws] (
     val label = serviceAndEndpoint(site, Some(endPoint))
     val body = if (bodyParams.nonEmpty) jsonBody(toJsBodyObject(bodyParams)) else noBody
 
-    ZStream.unwrapScoped[Any] {
-      buildRequest(
+    ZStream.unwrapScoped[Any](
+      streamedResponse(
         site,
         Method.fromString(method),
         endPoint,
         endPointParam,
         params,
         extraHeaders,
-        body
-      ).flatMap(request =>
-        ZClient.streaming(request).provideSomeEnvironment[Scope](_.add[Client](client))
-      ).timeoutFail(timeoutException(label))(requestTimeout)
-        .flatMap { response =>
-          if (response.status.isSuccess)
-            ZIO.succeed(response.body.asStream.chunks)
-          else
-            // never expose an error page as stream data - fail with a bounded diagnostic:
-            // at most EngineSupport.MaxErrorBodyBytes are read, within the error-body read
-            // timeout, so a huge or never-ending error body is neither buffered nor able to
-            // stall the stream
-            response.body.asStream
-              .take(EngineSupport.MaxErrorBodyBytes)
-              .runCollect
-              .timeout(errorBodyReadTimeout)
-              .map(bytes =>
-                new String(bytes.getOrElse(Chunk.empty).toArray, StandardCharsets.UTF_8)
-              )
-              // a failed diagnostic read must not mask the HTTP status
-              .orElseSucceed("")
-              .map(errorBody =>
-                ZStream.fail(
-                  EngineSupport.streamStatusException(label, response.status.code, errorBody)
-                )
-              )
+        body,
+        None,
+        code => code / 100 == 2
+      ).mapError {
+        case unbuilt: ZioHttpWSClientEngine.UnbuiltRequest =>
+          unbuilt.getCause // mapped as any other failure
+        case error => error
+      }.flatMap { case (head, chunks) =>
+        head.errorBody match {
+          case None => ZIO.succeed(chunks)
+          // never expose an error page as stream data
+          case Some(errorBody) =>
+            ZIO.fail(EngineSupport.streamStatusException(label, head.code, errorBody))
         }
-    }
+      }
+    )
+  }
+
+  // a streaming request's response, once its status and headers arrived (within the request
+  // timeout): the head, and - for an acceptable status - the body's chunks as received. For
+  // any other status the head carries a bounded diagnostic of the body and the body is empty:
+  // at most EngineSupport.MaxErrorBodyBytes are read, within the error-body read timeout, so a
+  // huge or never-ending error body is neither buffered nor able to stall the stream. A
+  // request that cannot be built fails with an UnbuiltRequest
+  private def streamedResponse(
+    site: SiteBinding,
+    method: Method,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    extraHeaders: Seq[(String, String)],
+    body: BodyFactory,
+    defaultContentType: Option[String],
+    acceptable: Int => Boolean
+  ): ZIO[Scope, Throwable, (ResponseHead, ZStream[Any, Throwable, Chunk[Byte]])] = {
+    val label = serviceAndEndpoint(site, Some(endPoint))
+
+    ZIO
+      .suspend(
+        buildRequest(
+          site,
+          method,
+          endPoint,
+          endPointParam,
+          params,
+          extraHeaders,
+          body,
+          defaultContentType
+        )
+      )
+      .mapError(new ZioHttpWSClientEngine.UnbuiltRequest(_))
+      .flatMap(request =>
+        ZClient.streaming(request).provideSomeEnvironment[Scope](_.add[Client](client))
+      )
+      .timeoutFail(timeoutException(label))(requestTimeout)
+      .flatMap { response =>
+        val code = response.status.code
+        val headers = headerMap(response)
+
+        if (acceptable(code))
+          ZIO.succeed((ResponseHead(code, headers, None), response.body.asStream.chunks))
+        else
+          response.body.asStream
+            .take(EngineSupport.MaxErrorBodyBytes)
+            .runCollect
+            .timeout(errorBodyReadTimeout)
+            .map(bytes =>
+              new String(bytes.getOrElse(Chunk.empty).toArray, StandardCharsets.UTF_8)
+            )
+            // a failed diagnostic read must not mask the HTTP status
+            .orElseSucceed("")
+            .map(errorBody =>
+              (
+                ResponseHead(code, headers, Some(errorBody)),
+                ZStream.empty: ZStream[Any, Throwable, Chunk[Byte]]
+              )
+            )
+      }
   }
 
   private def mapStreamError(
@@ -907,10 +1049,20 @@ final class ZioHttpWSClientEngine private[ws] (
     params: Seq[(String, Option[Any])],
     extraHeaders: Seq[(String, String)],
     acceptableStatusCodes: Seq[Int],
-    body: => BodyFactory
+    body: => BodyFactory,
+    defaultContentType: Option[String] = None
   ): Future[RichResponse] =
     Try(
-      buildRequest(site, method, endPoint, endPointParam, params, extraHeaders, body)
+      buildRequest(
+        site,
+        method,
+        endPoint,
+        endPointParam,
+        params,
+        extraHeaders,
+        body,
+        defaultContentType
+      )
     ) match {
       case Success(request) => run(send(site, endPoint, acceptableStatusCodes, request))
       case Failure(e)       => Future.failed(e)
@@ -925,12 +1077,22 @@ final class ZioHttpWSClientEngine private[ws] (
     params: Seq[(String, Option[Any])],
     extraHeaders: Seq[(String, String)],
     acceptableStatusCodes: Seq[Int],
-    body: => BodyFactory
+    body: => BodyFactory,
+    defaultContentType: Option[String] = None
   ): AsyncCall[RichResponse] =
     ZioInterop.engineCall(
       ZIO
         .attempt(
-          buildRequest(site, method, endPoint, endPointParam, params, extraHeaders, body)
+          buildRequest(
+            site,
+            method,
+            endPoint,
+            endPointParam,
+            params,
+            extraHeaders,
+            body,
+            defaultContentType
+          )
         )
         .flatMap(request => send(site, endPoint, acceptableStatusCodes, request)),
       runtime
@@ -991,13 +1153,18 @@ final class ZioHttpWSClientEngine private[ws] (
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
     extraHeaders: Seq[(String, String)],
-    body: BodyFactory
+    body: BodyFactory,
+    defaultContentType: Option[String]
   ): ZIO[Any, Throwable, Request] = {
     // resolved ONCE per request, so its headers and query params always come from the same
     // evaluation of a dynamic context (e.g. the same tenant/token)
     val requestContext = site.requestContextFn()
-    val headers = requestContext.authHeaders ++ extraHeaders
-    val callerContentType = headers.exists { case (name, _) => isContentType(name) }
+    val callerHeaders = requestContext.authHeaders ++ extraHeaders
+    val callerContentType = callerHeaders.exists { case (name, _) => isContentType(name) }
+    // a body's own type, sent as a header (a caller-provided one wins)
+    val headers =
+      if (callerContentType) callerHeaders
+      else defaultContentType.map("Content-Type" -> _).toSeq ++ callerHeaders
 
     for {
       url <- ZIO.fromEither(requestUrl(site, requestContext, endPoint, endPointParam, params))
@@ -1058,11 +1225,14 @@ final class ZioHttpWSClientEngine private[ws] (
         Some(body)
       else None,
       status = StatusData(code, body.string),
-      headers = response.headers.toList.groupBy(_.headerName).map { case (name, headers) =>
-        name -> headers.map(_.renderedValue)
-      }
+      headers = headerMap(response)
     )
   }
+
+  private def headerMap(response: Response): Map[String, Seq[String]] =
+    response.headers.toList.groupBy(_.headerName).map { case (name, headers) =>
+      name -> headers.map(_.renderedValue)
+    }
 
   // zio-http parses and re-renders the URL: the wire form is zio-http's rendering of it
   override def wireUrl(
@@ -1109,6 +1279,27 @@ final class ZioHttpWSClientEngine private[ws] (
   private def jsonBody(json: JsValue): BodyFactory = callerContentType => {
     val body = Body.fromString(renderJsonBody(json))
     ZIO.succeed(if (callerContentType) body else body.contentType(MediaType.application.json))
+  }
+
+  // an `execRich` body: JSON as every JSON body; text and bytes unchanged, their type sent as
+  // a header (`defaultContentType`) - zio-http would re-render a media type
+  private def requestBody(body: RequestBody): BodyFactory = body match {
+    case RequestBody.Empty           => noBody
+    case RequestBody.Json(json)      => jsonBody(json)
+    case RequestBody.Text(text, _)   => bytesBody(Bytes.utf8(text))
+    case RequestBody.Binary(data, _) => bytesBody(data)
+  }
+
+  private def bytesBody(bytes: Bytes): BodyFactory = {
+    val body = Body.fromArray(RequestBody.wholeArray(bytes))
+    _ => ZIO.succeed(body)
+  }
+
+  // the header a text / binary body sends unless the caller sent one (a JSON body sets its own)
+  private def defaultContentType(body: RequestBody): Option[String] = body match {
+    case RequestBody.Empty | RequestBody.Json(_) => None
+    case RequestBody.Text(_, mediaType)          => Some(mediaType)
+    case RequestBody.Binary(_, mediaType)        => Some(mediaType)
   }
 
   private def fileBody(file: File): BodyFactory = callerContentType =>
@@ -1203,6 +1394,9 @@ final class ZioHttpWSClientEngine private[ws] (
 }
 
 object ZioHttpWSClientEngine {
+
+  // marks a failure to build the request in `streamedResponse`
+  private[ws] final class UnbuiltRequest(cause: Throwable) extends Exception(cause)
 
   private val logger = org.slf4j.LoggerFactory.getLogger("ZioHttpWSClientEngine")
 

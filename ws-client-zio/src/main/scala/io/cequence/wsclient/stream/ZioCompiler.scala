@@ -33,8 +33,12 @@ private[wsclient] object ZioCompiler {
     else whole.slice(bytes.unsafeOffset, bytes.unsafeOffset + bytes.length)
   }
 
-  // a Chunk's array is not reachable: one copy
-  val FromChunk: Chunk[Byte] => Bytes = chunk => Bytes.unsafeWrap(chunk.toArray)
+  // an array-backed Chunk (what Chunk.fromArray and zio-http's bodies are) is shared, as
+  // ToChunk shares - neither ever mutates its array; any other Chunk is copied once
+  val FromChunk: Chunk[Byte] => Bytes = {
+    case Chunk.ByteArray(array, offset, length) => Bytes.unsafeWrap(array, offset, length)
+    case chunk                                  => Bytes.unsafeWrap(chunk.toArray)
+  }
 
   /**
    * `stream` as a ZIO byte stream; a ZIO byte-chunk leaf comes back as that stream, flattened

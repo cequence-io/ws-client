@@ -145,6 +145,41 @@ engine.execGETRich(site, "users", acceptableStatusCodes = Seq(200, 404)).map { r
 }
 ```
 
+## Any method, any body
+
+`execRich` / `execRichCall` (since 1.4.0) send a request with any of the methods `GET`, `POST`,
+`PUT`, `PATCH` and `DELETE`, in any letter case, and any `RequestBody`. That covers what the
+method-specific calls cannot: a `PATCH` whose body is a JSON array, a `DELETE` with a body, and
+a body that is not play-json at all.
+
+| `RequestBody` | Sent as | Default `Content-Type` |
+|---|---|---|
+| `Empty` | no body | none |
+| `Json(value)` | as every JSON body (`renderJsonBody`) | `application/json` |
+| `Text(content, mediaType)` | the string's UTF-8 bytes, unchanged | `text/plain; charset=UTF-8` |
+| `RequestBody.jsonText(json)` | JSON rendered by another library, byte for byte | `application/json` |
+| `Binary(bytes, mediaType)` | the bytes, unchanged | `application/octet-stream` |
+
+A `Content-Type` the caller sends (in the site's auth headers or `extraHeaders`) wins over the
+body's default, as for every other body. The Play engines' HTTP client adds `; charset=UTF-8` to a
+`text/*` type that has no charset. A `GET` with a body, or any other method, fails with a
+`CequenceWSException` and sends nothing. The response, status handling and failures are those of
+the method-specific calls. `execPATCHBodyRich` is the `PATCH` counterpart of `execPOSTBodyRich` /
+`execPUTBodyRich`: any JSON value, not only an object.
+
+```scala
+// JSON rendered with another library (e.g. zio-json), sent exactly as rendered
+engine.execRich(site, "POST", "hooks", body = RequestBody.jsonText(rendered),
+  extraHeaders = Seq("X-Signature" -> hmac(rendered)))
+
+engine.execRich(site, "DELETE", "items", body = RequestBody.Json(Json.arr("a", "b")))
+```
+
+Services on `WSClientWithEngineBase` have the same methods (`execRich`, `execRichCall`), with the
+endpoint first, as their other calls do. For a response that should be streamed, with its status
+and headers available first, see
+[Status and headers first](streaming.md#status-and-headers-first-execstreamrichcall).
+
 ## Request signing
 
 For signers such as AWS SigV4: `engine.renderJsonBody(json)` is the exact JSON text an engine
@@ -156,4 +191,6 @@ also percent-encodes the sub-delimiters `! $ & ' ( ) + , ; =` inside a path segm
 has no way to send a path as given - and a `%20` in the endpoint's query as `+`). With a
 `requestContextFun`, `wireUrl` and the request each evaluate it - sign and send with one fixed
 binding: `site.copy(requestContext = site.requestContextFn(), requestContextFun = None)`.
-`TransportSettings.httpVersion` selects HTTP/1.1 or HTTP/2 on the `jdk` engine.
+`TransportSettings.httpVersion` selects HTTP/1.1 or HTTP/2 on the `jdk` engine. To sign a body
+rendered elsewhere, send the signed text itself as `RequestBody.Text` / `RequestBody.jsonText`:
+it goes out as its UTF-8 bytes, unchanged, on every engine.
