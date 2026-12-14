@@ -6,13 +6,18 @@ import akka.http.scaladsl.unmarshalling.{Unmarshal, Unmarshaller}
 import akka.stream.Materializer
 import akka.stream.scaladsl.{Flow, Framing, Source}
 import akka.util.ByteString
-import io.cequence.wsclient.domain.{CequenceWSException, SiteBinding}
+import io.cequence.wsclient.domain.{
+  CequenceWSException,
+  RequestBody,
+  ResponsePart,
+  SiteBinding
+}
 import io.cequence.wsclient.service.{
   JsonStreamFrames,
   SourcePublishersAkka,
-  StreamErrorBody,
   StreamFailures,
   StreamedBody,
+  StreamedResponse,
   WSClientOutputStreamExtraAkka
 }
 import io.cequence.wsclient.service.spi.TransportSettings
@@ -21,6 +26,7 @@ import io.cequence.wsclient.stream.{AsyncStream, Bytes, SourceInterop}
 import org.slf4j.LoggerFactory
 import play.api.libs.json.JsValue
 import play.api.libs.ws.JsonBodyWritables._
+import play.api.libs.ws.StandaloneWSRequest
 
 import scala.concurrent.duration._
 import scala.concurrent.{ExecutionContext, Future}
@@ -299,6 +305,39 @@ class PlayWSStreamClientEngine(
       rawStream(site, endPoint, method, endPointParam, params, bodyParams, extraHeaders)
     )
 
+  // the response's head first, then its body (`execStreamRichCall`), as a NATIVE leaf: the
+  // request is sent per run, its body never exposed before the status was checked; a run that
+  // ends before the head arrived aborts the request (`StreamedBody`), as on the raw stream
+  override protected[wsclient] def responsePartStream(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)],
+    acceptable: Int => Boolean
+  ): AsyncStream[ResponsePart] =
+    SourceInterop.engineLeaf[ResponsePart](
+      Source
+        .lazySource(() =>
+          failingSource {
+            val request = withRequestBody(
+              getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders),
+              body
+            )
+
+            StreamedBody
+              .of[ResponsePart](
+                streamedResponse(request.withMethod(method), acceptable).map(_.parts)
+              )
+              // the Cequence taxonomy, as on the raw stream
+              .recover(handleException[ResponsePart](site, endPoint))
+          }
+        )
+        .mapMaterializedValue(_ => NotUsed)
+    )(materializer)
+
   // the raw stream; THROWS when the request cannot be built (see failingSource)
   private def rawStream(
     site: SiteBinding,
@@ -313,26 +352,13 @@ class PlayWSStreamClientEngine(
     val request =
       getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
 
-    val requestWithBody = if (bodyParams.nonEmpty) {
-      request.withBody(toJsBodyObject(bodyParams))
-    } else
-      request
+    val requestWithBody =
+      if (bodyParams.nonEmpty) request.withBody(toJsBodyObject(bodyParams)) else request
 
-    // never expose an error page as stream data: a non-2xx status fails the stream with a
-    // bounded diagnostic
+    // a non-2xx status fails the stream with a bounded diagnostic
     val source =
-      PlayWSStreaming.stream(requestWithBody.withMethod(method)).flatMap { response =>
-        if (response.status / 100 == 2)
-          Future.successful(response.bodyAsSource)
-        else
-          StreamErrorBody
-            .read(response.bodyAsSource, EngineSupport.ErrorBodyReadTimeoutMs.millis)
-            .map(errorBody =>
-              Source.failed[ByteString](
-                EngineSupport.streamStatusException(prefix, response.status, errorBody)
-              )
-            )
-      }
+      streamedResponse(requestWithBody.withMethod(method), _ / 100 == 2)
+        .map(_.bodyOrFailure(prefix))
 
     // a run that ends before the response head arrived still aborts the request
     // (`StreamedBody`). A failure is logged once, by its kind (`StreamFailures.log`: a non-2xx
@@ -347,6 +373,24 @@ class PlayWSStreamClientEngine(
       throw e
     }
   }
+
+  // a streaming request's response, once its status and headers arrived (the raw and the
+  // head-first streams)
+  private def streamedResponse(
+    request: StandaloneWSRequest,
+    acceptable: Int => Boolean
+  ): Future[StreamedResponse] =
+    PlayWSStreaming
+      .stream(request)
+      .flatMap(response =>
+        StreamedResponse.of(
+          response.status,
+          response.headers.map { case (name, values) => name -> values.toSeq },
+          response.bodyAsSource,
+          acceptable,
+          EngineSupport.ErrorBodyReadTimeoutMs.millis
+        )
+      )
 }
 
 object PlayWSStreamClientEngine {

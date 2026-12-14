@@ -1,6 +1,11 @@
 package io.cequence.wsclient.service
 
-import io.cequence.wsclient.domain.{CequenceWSException, RichResponse, SiteBinding}
+import io.cequence.wsclient.domain.{
+  CequenceWSException,
+  RequestBody,
+  RichResponse,
+  SiteBinding
+}
 import io.cequence.wsclient.service.spi.TransportSettings
 import io.cequence.wsclient.service.ws.{FilePart, WireFormat}
 import io.cequence.wsclient.stream.AsyncCall
@@ -158,6 +163,31 @@ trait WSClientEngine extends WSClientBase {
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse]
 
+  /**
+   * A PATCH with `body` as its JSON body - the PATCH counterpart of [[execPOSTBodyRich]]
+   * (since
+   * 1.4.0): any JSON value (an array, a primitive), not only an object.
+   */
+  def execPATCHBodyRich(
+    site: SiteBinding,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: JsValue,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    execRich(
+      site,
+      "PATCH",
+      endPoint,
+      endPointParam,
+      params,
+      RequestBody.Json(body),
+      extraHeaders,
+      acceptableStatusCodes
+    )
+
   /////////
   // PUT //
   /////////
@@ -209,6 +239,83 @@ trait WSClientEngine extends WSClientBase {
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse]
+
+  /////////////////////
+  // ANY METHOD/BODY //
+  /////////////////////
+
+  /**
+   * A request with any of the methods GET, POST, PUT, PATCH and DELETE (given in any letter
+   * case) and any [[io.cequence.wsclient.domain.RequestBody]] (since 1.4.0) - a JSON value of
+   * any kind, text sent byte for byte (JSON rendered by another library, a signed payload),
+   * bytes, or none; also a body on a DELETE. The response, status handling and failures are
+   * those of the method-specific calls (`execPOSTBodyRich` ...). A GET takes no body: a GET
+   * with one fails, as does any other method, with a
+   * [[io.cequence.wsclient.domain.CequenceWSException]].
+   *
+   * Every ws-client engine implements it. The default - for an engine from elsewhere - sends
+   * what the method-specific calls can express (a GET or DELETE without a body, a POST or PUT
+   * with a JSON body) and fails anything else as unsupported.
+   */
+  def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      (m, body) match {
+        case ("GET", RequestBody.Empty) =>
+          execGETRich(
+            site,
+            endPoint,
+            endPointParam,
+            params,
+            extraHeaders,
+            acceptableStatusCodes
+          )
+        case ("DELETE", RequestBody.Empty) =>
+          execDELETERich(
+            site,
+            endPoint,
+            endPointParam,
+            params,
+            extraHeaders,
+            acceptableStatusCodes
+          )
+        case ("POST", RequestBody.Json(json)) =>
+          execPOSTBodyRich(
+            site,
+            endPoint,
+            endPointParam,
+            params,
+            json,
+            extraHeaders,
+            acceptableStatusCodes
+          )
+        case ("PUT", RequestBody.Json(json)) =>
+          execPUTBodyRich(
+            site,
+            endPoint,
+            endPointParam,
+            params,
+            json,
+            extraHeaders,
+            acceptableStatusCodes
+          )
+        case _ =>
+          Future.failed(
+            new CequenceWSException(
+              s"${getClass.getSimpleName} does not support a $m request with " +
+                s"${WSClientEngine.describe(body)}."
+            )
+          )
+      }
+    }
 
   ///////////
   // CALLS //
@@ -390,6 +497,50 @@ trait WSClientEngine extends WSClientBase {
       )
     )
 
+  def execPATCHBodyRichCall(
+    site: SiteBinding,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: JsValue,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): AsyncCall[RichResponse] =
+    execRichCall(
+      site,
+      "PATCH",
+      endPoint,
+      endPointParam,
+      params,
+      RequestBody.Json(body),
+      extraHeaders,
+      acceptableStatusCodes
+    )
+
+  /** [[execRich]] as a call (since 1.4.0). */
+  def execRichCall(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): AsyncCall[RichResponse] =
+    AsyncCall.future(
+      execRich(
+        site,
+        method,
+        endPoint,
+        endPointParam,
+        params,
+        body,
+        extraHeaders,
+        acceptableStatusCodes
+      )
+    )
+
   def execPUTRichCall(
     site: SiteBinding,
     endPoint: String,
@@ -545,5 +696,58 @@ trait WSClientEngine extends WSClientBase {
     }.flatten
 
     JsObject(fields)
+  }
+}
+
+object WSClientEngine {
+
+  // the methods `execRich` (and the service downloads) take
+  private[wsclient] val RequestMethods: Seq[String] =
+    Seq("GET", "POST", "PUT", "PATCH", "DELETE")
+
+  // the method of an `execRich` request, normalized - or why the request cannot be sent
+  private[wsclient] def requestMethod(
+    method: String,
+    body: RequestBody
+  ): Either[CequenceWSException, String] = {
+    val normalized = String.valueOf(method).toUpperCase(java.util.Locale.ROOT)
+    if (!RequestMethods.contains(normalized))
+      Left(
+        new CequenceWSException(
+          s"Unsupported request method: $method (one of ${RequestMethods.mkString(", ")})."
+        )
+      )
+    else if (normalized == "GET" && body != RequestBody.Empty)
+      Left(new CequenceWSException(s"A GET request takes no body (given ${describe(body)})."))
+    else
+      Right(normalized)
+  }
+
+  /**
+   * `run` with the method of an `execRich` request, normalized - or, for a method / body pair
+   * `execRich` does not take, the failure of [[requestMethod]].
+   */
+  private[wsclient] def withRequestMethod[A](
+    method: String,
+    body: RequestBody
+  )(
+    run: String => Future[A]
+  ): Future[A] =
+    requestMethod(method, body).fold(invalid => Future.failed[A](invalid), run)
+
+  /** [[withRequestMethod]] for a call. */
+  private[wsclient] def withRequestMethodCall[A](
+    method: String,
+    body: RequestBody
+  )(
+    run: String => AsyncCall[A]
+  ): AsyncCall[A] =
+    requestMethod(method, body).fold(invalid => AsyncCall.failed[A](invalid), run)
+
+  private[wsclient] def describe(body: RequestBody): String = body match {
+    case RequestBody.Empty     => "no body"
+    case _: RequestBody.Json   => "a JSON body"
+    case _: RequestBody.Text   => "a text body"
+    case _: RequestBody.Binary => "a binary body"
   }
 }

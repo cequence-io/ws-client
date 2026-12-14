@@ -11,6 +11,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Note: `onSubscribe` is deferred until the future completes - legal per Reactive Streams (no
  * signal may precede it, and no demand can be serviced before the response exists anyway).
+ *
+ * Unused since 1.4.0 (the jdk engine's streams cancel before the response arrived); kept for
+ * the ws-client-jdk jars before it, which call it.
  */
 private[wsclient] final class FuturePublisher[T](future: CompletableFuture[Flow.Publisher[T]])
     extends Flow.Publisher[T] {

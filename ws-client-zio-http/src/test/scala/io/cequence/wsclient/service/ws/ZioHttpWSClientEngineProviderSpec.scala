@@ -5,6 +5,7 @@ import io.cequence.wsclient.domain.{
   CequenceWSHttpStatusException,
   CequenceWSTimeoutException,
   CequenceWSUnknownHostException,
+  RichStreamResponse,
   SimpleRichResponse,
   SiteBinding,
   StatusData,
@@ -15,7 +16,11 @@ import io.cequence.wsclient.service.spi.{
   TransportSettings,
   WSClientEngineRegistry
 }
-import io.cequence.wsclient.testkit.{AsyncStreamContract, LatchedSubscriber}
+import io.cequence.wsclient.testkit.{
+  AsyncStreamContract,
+  LatchedSubscriber,
+  RichRequestContract
+}
 import io.cequence.wsclient.testkit.TestServers.{
   asyncStreamContract,
   CookieIsolation,
@@ -242,6 +247,97 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
           neutralBridges = 2,
           downloadPlan = "native(zio) -> mapError"
         )
+      finally engine.close()
+    }
+
+    "honor the rich-request contract (any method and body, status and headers first)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        RichRequestContract
+          .run(engine)
+          .mismatches(RichRequestContract.expectedStreaming) shouldBe empty
+      finally engine.close()
+    }
+
+    "serve a streamed response with its head natively to ZIO" in {
+      import io.cequence.wsclient.stream.ZioInterop._
+
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val aborted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val finished = new java.util.concurrent.CountDownLatch(1)
+
+      try
+        withServer(
+          "/mcp" -> { exchange =>
+            val request = new String(exchange.getRequestBody.readAllBytes(), "UTF-8")
+            exchange.getResponseHeaders.add("Content-Type", "text/event-stream")
+            exchange.getResponseHeaders.add("Mcp-Session-Id", "abc")
+            exchange.sendResponseHeaders(200, 0)
+            val out = exchange.getResponseBody
+            out.write(s"data: $request\n\n".getBytes("UTF-8"))
+            out.close()
+          },
+          "/late" -> { exchange =>
+            exchange.getRequestBody.readAllBytes()
+            try {
+              Thread.sleep(1500)
+              exchange.sendResponseHeaders(200, 0)
+              val out = exchange.getResponseBody
+              val deadline = System.nanoTime() + 6000000000L
+              while (System.nanoTime() < deadline) {
+                out.write(":\n\n".getBytes("UTF-8"))
+                out.flush()
+                Thread.sleep(10)
+              }
+            } catch {
+              case _: java.io.IOException => aborted.set(true)
+            } finally {
+              Try(exchange.close())
+              finished.countDown()
+            }
+          }
+        ) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+
+          val mcpExchange: zio.Task[(Option[String], String, String)] = for {
+            response <- engine
+              .execStreamRichCall(
+                site,
+                "POST",
+                "mcp",
+                body = io.cequence.wsclient.domain.RequestBody.jsonText("{\"id\":1}")
+              )
+              .toZIO
+            // the engine's own stream: no bridge
+            plan = response.body.get.describe
+            bytes <- response.body.get.toZByteStream.runCollect
+          } yield (response.header("mcp-session-id"), plan, new String(bytes.toArray, "UTF-8"))
+
+          val (session, plan, body) = zio.Unsafe.unsafe { implicit unsafe =>
+            Await.result(zio.Runtime.default.unsafe.runToFuture(mcpExchange), 30.seconds)
+          }
+          session shouldBe Some("abc")
+          plan should startWith("native(zio)")
+          body shouldBe "data: {\"id\":1}\n\n"
+
+          // a ZIO timeout interrupts the call before the head: the request is aborted
+          val timedOut: Option[RichStreamResponse] = zio.Unsafe.unsafe { implicit unsafe =>
+            Await.result(
+              zio.Runtime.default.unsafe.runToFuture(
+                engine
+                  .execStreamRichCall(site, "GET", "late")
+                  .toZIO
+                  .timeout(zio.Duration.fromMillis(300))
+              ),
+              30.seconds
+            )
+          }
+          timedOut shouldBe None
+          finished.await(15, java.util.concurrent.TimeUnit.SECONDS)
+          aborted.get() shouldBe true
+        }
       finally engine.close()
     }
 

@@ -3,6 +3,7 @@ package io.cequence.wsclient.service.ws
 import io.cequence.wsclient.domain._
 import io.cequence.wsclient.service.WSClientEngine
 import io.cequence.wsclient.service.spi.TransportSettings
+import io.cequence.wsclient.stream.Bytes
 import play.api.libs.json.{JsValue, Json}
 import sttp.client4._
 import sttp.client4.httpclient.HttpClientFutureBackend
@@ -451,11 +452,60 @@ final class SttpWSClientEngine private[ws] (
     Uri.unsafeParse(site.createURL(Some(endPoint), endPointParam)).addParams(definedParams: _*)
   }
 
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      scala.util.Try(
+        withRequestBody(
+          request(site, Method(m), endPoint, endPointParam, params, extraHeaders),
+          body
+        )
+      ) match {
+        case scala.util.Success(built) =>
+          execRequest(site, built, Some(endPoint), acceptableStatusCodes)
+        case scala.util.Failure(e) => Future.failed(e)
+      }
+    }
+
+  // an `execRich` body: JSON as every JSON body; text and bytes unchanged, with their type
+  // unless the caller sent one
+  private def withRequestBody(
+    request: Request[String],
+    body: RequestBody
+  ): Request[String] = body match {
+    case RequestBody.Empty      => request
+    case RequestBody.Json(json) => withJsonBody(request, json)
+    case RequestBody.Text(text, mediaType) =>
+      withBytesBody(request, Bytes.utf8(text), mediaType)
+    case RequestBody.Binary(data, mediaType) => withBytesBody(request, data, mediaType)
+  }
+
+  private def withBytesBody(
+    request: Request[String],
+    bytes: Bytes,
+    mediaType: String
+  ): Request[String] = {
+    val withBody = request.body(RequestBody.wholeArray(bytes))
+    if (request.header("Content-Type").isDefined) withBody else withBody.contentType(mediaType)
+  }
+
+  // application/json unless the caller sent a Content-Type (as on the other engines)
   private def withJsonBody(
     request: Request[String],
     body: JsValue
-  ): Request[String] =
-    request.body(renderJsonBody(body)).contentType(MediaType.ApplicationJson)
+  ): Request[String] = {
+    val withBody = request.body(renderJsonBody(body))
+    if (request.header("Content-Type").isDefined) withBody
+    else withBody.contentType(MediaType.ApplicationJson)
+  }
 
   private def withMultipartBody(
     request: Request[String],

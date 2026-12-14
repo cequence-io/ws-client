@@ -7,6 +7,7 @@ import akka.util.ByteString
 import io.cequence.wsclient.domain._
 import io.cequence.wsclient.service.{WSClientEngine, WSClientInputStreamExtraAkka}
 import io.cequence.wsclient.service.spi.TransportSettings
+import io.cequence.wsclient.stream.Bytes
 import io.cequence.wsclient.service.ws.PlayWSMultipartWritable.{
   writeableOf_MultipartFormData,
   writeableOf_MultipartFormDataInMemory
@@ -16,6 +17,7 @@ import play.api.libs.ws.JsonBodyWritables._
 import play.api.libs.ws.{
   BodyWritable,
   DefaultBodyWritables,
+  InMemoryBody,
   DefaultWSProxyServer,
   StandaloneWSClient,
   StandaloneWSRequest
@@ -584,6 +586,57 @@ class PlayWSClientEngine(
       acceptableStatusCodes,
       endPointForLogging
     )
+
+  ///////////////////////
+  // Any method / body //
+  ///////////////////////
+
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      failingFuture(site, endPoint) {
+        val request =
+          getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders)
+
+        execRequestAux(
+          site,
+          withRequestBody(request, body),
+          _.execute(m),
+          acceptableStatusCodes,
+          Some(endPoint)
+        )
+      }
+    }
+
+  // an `execRich` body: JSON as every JSON body; text and bytes unchanged. Play WS adds the
+  // body's Content-Type only where the request has none - a caller-provided one wins
+  protected[ws] def withRequestBody(
+    request: StandaloneWSRequest,
+    body: RequestBody
+  ): StandaloneWSRequest = body match {
+    case RequestBody.Empty      => request
+    case RequestBody.Json(json) => request.withBody(json)
+    case RequestBody.Text(text, mediaType) =>
+      withBytesBody(request, Bytes.utf8(text), mediaType)
+    case RequestBody.Binary(data, mediaType) => withBytesBody(request, data, mediaType)
+  }
+
+  private def withBytesBody(
+    request: StandaloneWSRequest,
+    bytes: Bytes,
+    mediaType: String
+  ): StandaloneWSRequest =
+    request.withBody(
+      ByteString.fromArrayUnsafe(bytes.unsafeArray, bytes.unsafeOffset, bytes.length)
+    )(BodyWritable[ByteString](InMemoryBody(_), mediaType))
 
   ////////////////
   // WS Request //

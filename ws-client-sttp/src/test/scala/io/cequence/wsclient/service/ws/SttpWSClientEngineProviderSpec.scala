@@ -197,6 +197,17 @@ class SttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       finally engine.close()
     }
 
+    "honor the rich-request contract (any method and body)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            io.cequence.wsclient.testkit.RichRequestContract.expectedBuffered
+          ) shouldBe empty
+      finally engine.close()
+    }
+
     "be discovered and work on a thread whose context class loader cannot see ws-client" in {
       io.cequence.wsclient.testkit.TestServers
         .foreignContextClassLoader(expectedEngineId) shouldBe empty
