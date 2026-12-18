@@ -33,7 +33,7 @@ Note that all the tests (around 150) from the original Python library with some 
 Add the following dependency to your build.sbt:
 
 ```scala
-libraryDependencies += "io.cequence" %% "json-repair" % "1.1.5"
+libraryDependencies += "io.cequence" %% "json-repair" % "1.3.1"
 ```
 
 ## Usage
