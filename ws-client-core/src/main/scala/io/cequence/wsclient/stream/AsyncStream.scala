@@ -295,7 +295,10 @@ abstract class AsyncStream[+A] private[wsclient] () {
    * `f` is called exactly once per started run. On `Completed` / `Failed(e)` the downstream
    * signal is delivered only after `f`'s future completed: a failing `f` fails a completed
    * run, and is attached to `e` (suppressed) on a failed one. On `Cancelled`, `f` is called
-   * after the upstream was cancelled (the neutral interpreter does not wait for it).
+   * after the upstream was told to cancel (the neutral interpreter does not wait for `f`). A
+   * `Flow.Publisher` that is serving a `request` at that moment gets its `cancel` when that
+   * call returns (the calls on a subscription are serialized, Reactive Streams rule 2.7) - `f`
+   * does not wait for it, so it may run before.
    */
   def guaranteeCase(f: Termination => Future[Unit]): AsyncStream[A] = OnTerminate(this, f)
 

@@ -4,7 +4,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executors, Flow, TimeUnit}
 import scala.collection.JavaConverters._
 import scala.concurrent.{Future, Promise}
 import scala.util.Try
@@ -81,18 +81,85 @@ class AsyncStreamLifecycleSpec extends AnyWordSpec with Matchers with StreamTest
     }
 
     "call the hook after the upstream was cancelled" in {
-      val publisher = new TrackedPublisher(1 to 1000)
+      val cancellations = new AtomicInteger()
       val cancelledBeforeHook = new AtomicBoolean(false)
       val hooked = new CountDownLatch(1)
+      // ONE thread subscribes, serves `request` and emits - in this order, so no `request` is
+      // running any more when the consumer cancels (see the next test for one that is)
+      val io = Executors.newSingleThreadExecutor()
+      try {
+        val publisher = new Flow.Publisher[Int] {
+          override def subscribe(subscriber: Flow.Subscriber[_ >: Int]): Unit =
+            io.execute(() =>
+              subscriber.onSubscribe(new Flow.Subscription {
+                private val requested = new AtomicBoolean(false)
+                override def request(n: Long): Unit =
+                  if (requested.compareAndSet(false, true))
+                    io.execute { () =>
+                      subscriber.onNext(1)
+                      subscriber.onNext(2)
+                    }
+                override def cancel(): Unit = {
+                  cancellations.incrementAndGet()
+                  ()
+                }
+              })
+            )
+        }
+        run(
+          AsyncStream
+            .fromPublisher(() => publisher)
+            .onTerminate { t =>
+              if (t == Termination.Cancelled)
+                cancelledBeforeHook.set(cancellations.get() == 1)
+              hooked.countDown()
+            }
+            .take(2)
+        ) shouldBe Seq(1, 2)
+        hooked.await(10, TimeUnit.SECONDS) shouldBe true
+        cancelledBeforeHook.get() shouldBe true
+      } finally io.shutdown()
+    }
+
+    "not hold the hook back for a publisher busy in request, which is cancelled right after" in {
+      val causes = new ConcurrentLinkedQueue[Termination]()
+      val inRequest = new AtomicBoolean(false)
+      val cancelledInRequest = new AtomicBoolean(false)
+      val cancellations = new AtomicInteger()
+      val returnFromRequest = new CountDownLatch(1)
+      // emits inside `request`, which returns only when the test says so: until then nobody may
+      // call `cancel` on the subscription (Reactive Streams rule 2.7)
+      val publisher = new Flow.Publisher[Int] {
+        override def subscribe(subscriber: Flow.Subscriber[_ >: Int]): Unit =
+          StreamTestSupport.ioExecutor.execute(() =>
+            subscriber.onSubscribe(new Flow.Subscription {
+              private val requested = new AtomicBoolean(false)
+              override def request(n: Long): Unit =
+                if (requested.compareAndSet(false, true)) {
+                  inRequest.set(true)
+                  subscriber.onNext(1)
+                  subscriber.onNext(2)
+                  returnFromRequest.await(10, TimeUnit.SECONDS)
+                  inRequest.set(false)
+                }
+              override def cancel(): Unit = {
+                if (inRequest.get()) cancelledInRequest.set(true)
+                cancellations.incrementAndGet()
+                ()
+              }
+            })
+          )
+      }
       run(
-        publisher.stream.onTerminate { t =>
-          if (t == Termination.Cancelled)
-            cancelledBeforeHook.set(publisher.cancellations.get() == 1)
-          hooked.countDown()
-        }.take(2)
+        AsyncStream.fromPublisher(() => publisher).onTerminate(t => causes.add(t)).take(2)
       ) shouldBe Seq(1, 2)
-      hooked.await(10, TimeUnit.SECONDS) shouldBe true
-      cancelledBeforeHook.get() shouldBe true
+
+      eventually(causes.asScala.toList shouldBe List(Termination.Cancelled))
+      cancellations.get() shouldBe 0
+      returnFromRequest.countDown()
+      eventually(cancellations.get() shouldBe 1)
+      cancelledInRequest.get() shouldBe false
+      causes.size shouldBe 1
     }
 
     "fire once per run, also when cancelled before the first element" in {
