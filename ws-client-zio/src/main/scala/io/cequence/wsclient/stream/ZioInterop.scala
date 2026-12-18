@@ -45,9 +45,24 @@ private[wsclient] final class ZioLeaf[A] private[wsclient] (
   // the same as an effect: native to ZIO, so interrupting it before it completed aborts the
   // request (the preflight's scope is closed)
   override def preflightCall[B](whole: AsyncStream[B]): AsyncCall[AsyncStream[B]] =
+    preflightCallMap[B, AsyncStream[B]](whole, identity, PartialFunction.empty)
+
+  override def preflightCallMap[B, C](
+    whole: AsyncStream[B],
+    f: AsyncStream[B] => C,
+    recovery: PartialFunction[Throwable, AsyncCall[C]]
+  ): AsyncCall[C] = {
+    val compiler = new ZioCallCompiler(BridgeCounter.current())
     AsyncCall.fromNative(
-      new ZioCall(ZioBridges.preflightTask(ZioCompiler.toZStream(whole), runtime), runtime)
+      new ZioCall(
+        ZioBridges.preflightTask(ZioCompiler.toZStream(whole), runtime)(
+          f,
+          compiler.recovered(recovery)
+        ),
+        runtime
+      )
     )
+  }
 }
 
 /** A ZIO pipeline kept native inside an [[AsyncPipe]]. */
@@ -289,13 +304,18 @@ private[wsclient] object ZioBridges {
    * fiber of its own (the pulls' children must outlive this call), awaited by the calling
    * fiber. Interrupting the call before it completed interrupts that fiber: the preflight's
    * scope is closed, so the request is aborted - and a run handed over in the same instant is
-   * released. Once the call completed, the stream it returned belongs to its consumer.
+   * released (see `ZioHandOver`). Once the call completed, the stream it returned belongs to
+   * its consumer. `f` makes the call's value of that stream, and `recover` one of a failure,
+   * as parts of the hand-over.
    */
-  def preflightTask[A](
+  def preflightTask[A, B](
     stream: ZStream[Any, Throwable, A],
     runtime: Runtime[Any]
-  ): Task[AsyncStream[A]] =
-    ZIO.uninterruptibleMask { restore =>
+  )(
+    f: AsyncStream[A] => B,
+    recover: Cause[Throwable] => Task[B]
+  ): Task[B] =
+    ZioHandOver[PreflightedRun[A], B] { restore =>
       for {
         handoff <- Promise.make[Throwable, PreflightedRun[A]]
         fiber <- preflightFiber[A](
@@ -316,8 +336,11 @@ private[wsclient] object ZioBridges {
             case None            => ZIO.unit
           }
         )
-      } yield AsyncStream.fromNative(new ZioLeaf(run.native, runtime, Some(run)))
-    }
+      } yield run
+    }(
+      run => f(AsyncStream.fromNative(new ZioLeaf(run.native, runtime, Some(run)))),
+      recover
+    )(_.abandon)
 
   // the preflight itself: `deliver` gets the run once the first chunk arrived (the effect then
   // stays - holding the pulls' fiber - until the run ended), or the stream's own exception.

@@ -174,7 +174,8 @@ private[wsclient] final case class RecoverWith[A](
 /**
  * `f` exactly once per started run. On `Completed` / `Failed` the downstream signal waits for
  * `f`'s future (a failing `f` fails a completed stream, and is added as suppressed to a
- * failure); on `Cancelled`, `f` is called after the upstream was cancelled.
+ * failure); on `Cancelled`, `f` is called after the upstream's `cancel()` returned - which
+ * does not wait for a publisher that is serving a `request` (`SubscriberCursor`).
  */
 private[wsclient] final case class OnTerminate[A](
   upstream: AsyncStream[A],

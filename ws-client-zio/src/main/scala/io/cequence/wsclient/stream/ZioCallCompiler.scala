@@ -77,6 +77,21 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
         compile(call)
     }
 
+  /** `recovery` of a failure, compiled per run - `cause` itself if it is not defined there. */
+  def recovered[A](
+    recovery: PartialFunction[Throwable, AsyncCall[A]]
+  )(
+    cause: Cause[Throwable]
+  ): Task[A] =
+    failureOf(cause) match {
+      case Some(e) =>
+        ZIO.attempt(BridgeCounter.withCounter(bridges)(recovery.lift(e))).flatMap {
+          case Some(call) => child(call)
+          case None       => ZIO.refailCause(cause)
+        }
+      case None => ZIO.refailCause(cause)
+    }
+
   private def failureOf(cause: Cause[Throwable]): Option[Throwable] =
     ZioCompiler.failureOf(cause)
 
@@ -127,9 +142,23 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
   }
 
   // the neutral preflight (a non-ZIO stream), interrupted with the fiber: the request is aborted
-  def runPreflight[A](stream: AsyncStream[A]): Task[AsyncStream[A]] = {
+  def runPreflight[A](stream: AsyncStream[A]): Task[AsyncStream[A]] =
+    runPreflightMap[A, AsyncStream[A]](stream, identity, PartialFunction.empty)
+
+  override def runPreflightMap[A, B](
+    stream: AsyncStream[A],
+    f: AsyncStream[A] => B,
+    recovery: PartialFunction[Throwable, AsyncCall[B]]
+  ): Task[B] = {
     bridges.add(1)
-    ZIO.uninterruptibleMask { restore =>
+
+    // a stream that arrived but that nobody got
+    def discard(preflighted: AsyncStream[A]): UIO[Unit] =
+      ZIO.executorWith(executor =>
+        ZIO.attempt(preflighted.run(_ => ())(executor.asExecutionContext).cancel()).ignore
+      )
+
+    ZioHandOver[AsyncStream[A], B] { restore =>
       ZIO.executor.flatMap { executor =>
         ZIO
           .attempt(
@@ -139,10 +168,15 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
             )
           )
           .flatMap { run =>
-            restore(ZIO.fromFuture(_ => run.result)).onInterrupt(ZIO.succeed(run.cancel()))
+            restore(ZIO.fromFuture(_ => run.result)).onInterrupt(
+              // the cancel completes the result - unless the stream had arrived before it
+              ZIO.succeed(run.cancel()) *> ZIO.suspendSucceed(
+                run.result.value.flatMap(_.toOption).fold[UIO[Unit]](ZIO.unit)(discard)
+              )
+            )
           }
       }
-    }
+    }(f, recovered(recovery))(discard)
   }
 
   // the stream natively (ZioCompiler: a ZIO leaf stays itself), folded by ZIO's own run;

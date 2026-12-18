@@ -208,7 +208,9 @@ texts.runForeach(println)           // runs on the given ExecutionContext - noth
 - **Failures** of user functions (and failed `evalMap` futures) fail the stream with that
   exception, unwrapped; there is no resume supervision. `guaranteeCase` / `onTerminate` hooks
   run exactly once per run (`Completed` / `Failed` / `Cancelled`), and a `stateful` end hook and
-  a `Completed` hook finish before the completion goes downstream.
+  a `Completed` hook finish before the completion goes downstream. A `Cancelled` hook runs after
+  the upstream was told to cancel; a `Flow.Publisher` that is serving a `request` at that moment
+  gets its `cancel` when that call returns, possibly after the hook ran.
 
 ### Operators
 

@@ -5,9 +5,9 @@ import io.cequence.wsclient.stream.ZioInterop._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import zio.stream.ZStream
-import zio.{Exit, FiberRef, ZIO}
+import zio.{FiberRef, ZIO}
 
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import scala.concurrent.{ExecutionContext, Future}
 
 /**
@@ -301,17 +301,16 @@ class ZioCallStreamsSpec extends AnyWordSpec with Matchers with ZioTestSupport {
           )
           .flatMap(_ => ZStream(1, 2))
           .toAsyncStream
+        val received = new AtomicReference[AsyncStream[Int]]()
         unsafeRun(
           for {
-            fiber <- stream.preflightCall.toZIO.fork
+            // what the caller's next step got is the caller's - also when the interrupt then
+            // replaces the fiber's own result
+            fiber <- stream.preflightCall.toZIO.map(received.set).fork
             _ <- ZIO.yieldNow
-            exit <- fiber.interrupt
-            _ <- exit match {
-              case Exit.Success(handedOver) =>
-                // it completed first: the stream is ours - run its first element and stop
-                handedOver.toZStream.take(1).runDrain
-              case Exit.Failure(_) => ZIO.unit
-            }
+            _ <- fiber.interrupt
+            // it completed first: the stream is ours - run its first element and stop
+            _ <- ZIO.foreachDiscard(Option(received.get))(_.toZStream.take(1).runDrain)
           } yield ()
         )
         eventually(released.get shouldBe opened.get)
