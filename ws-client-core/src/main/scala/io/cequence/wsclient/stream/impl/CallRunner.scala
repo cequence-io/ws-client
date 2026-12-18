@@ -259,7 +259,11 @@ private[wsclient] final class CallFiber(
           null
       }
 
-    case RunPreflight(stream) =>
+    case RunPreflight(stream, f, recovery) =>
+      // `f` and the recovery on `ec`, as the operators' frames: no cancel is looked at between
+      // the preflighted stream, `f` and the next operator
+      frames.push(new RecoverFrame(e => recovery.applyOrElse(e, FailedCall(_: Throwable))))
+      frames.push(new MapFrame(f.asInstanceOf[Any => Any]))
       // the neutral preflight, cancelled with this run: the request is aborted
       Try(NeutralRunner.startPreflight(stream, StreamRuntime.context(ec, bridges))) match {
         case Failure(e) => new Err(e)

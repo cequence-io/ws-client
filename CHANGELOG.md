@@ -42,6 +42,11 @@ Use one version for all ws-client artifacts on a classpath (see
 - `jdk`: cancelling a raw or JSON stream before the response head arrived now cancels the
   request (on Java 16+ the exchange is aborted at once); before, the request ran on until the
   head arrived.
+- ZIO: `preflightCall` compiled for ZIO no longer holds its request open when its fiber is
+  interrupted in the instant the first element arrived: the stream reaches the caller's next
+  step or is released (since 1.3.0 it could be lost between the two, rarely). The same for a
+  service's streamed downloads as calls (`execStreamDownloadCall`, `execGETStreamCall`,
+  `execPOSTStreamCall`), on ZIO and - cancelled - on the `Future` interpreter.
 
 **Performance**
 

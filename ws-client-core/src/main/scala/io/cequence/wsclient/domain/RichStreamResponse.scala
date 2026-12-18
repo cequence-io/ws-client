@@ -87,8 +87,10 @@ private[wsclient] object RichStreamResponses {
   /**
    * Per run: `parts()` preflighted - the call completes with the response once its head
    * arrived. For a status that is not acceptable the stream (which ended with its head) is run
-   * out first. A failure before the head goes through `recover`, if given (as the site's
-   * `recoverErrors` for `execRich`); the recovered response is served buffered.
+   * out, releasing what it held. The response is built where the stream is handed over
+   * (`preflightCallMap`): a call interrupted at that instant drops no open request. A failure
+   * before the head goes through `recover`, if given (as the site's `recoverErrors` for
+   * `execRich`); the recovered response is served buffered.
    */
   def fromParts(
     parts: () => AsyncStream[ResponsePart],
@@ -98,51 +100,48 @@ private[wsclient] object RichStreamResponses {
   )(
     implicit ec: ExecutionContext
   ): AsyncCall[RichStreamResponse] = {
-    val call = AsyncCall.defer {
+    // the recovery is a part of the hand-over too: an operator after it could drop the body
+    val recovery: PartialFunction[Throwable, AsyncCall[RichStreamResponse]] =
+      recover.fold(PartialFunction.empty[Throwable, AsyncCall[RichStreamResponse]])(pf => {
+        case e if pf.isDefinedAt(e) =>
+          Try(pf(e)) match {
+            case Success(recovered) =>
+              fromParts(() => buffered(recovered, acceptable), acceptable, None, owner)
+            case Failure(failure) => AsyncCall.failed[RichStreamResponse](failure)
+          }
+      })
+
+    AsyncCall.defer {
       // per run: the head the run's stream delivered first
       val head = new AtomicReference[ResponseHead]()
 
-      parts().map {
-        case first: ResponseHead =>
-          head.compareAndSet(null, first)
-          first
-        case chunk => chunk
-      }.preflightCall.flatMap { preflighted =>
-        Option(head.get()) match {
-          case Some(ResponseHead(code, headers, None)) =>
-            AsyncCall.successful[RichStreamResponse](
+      AsyncStream
+        .orFailed(parts())
+        .map {
+          case first: ResponseHead =>
+            head.compareAndSet(null, first)
+            first
+          case chunk => chunk
+        }
+        .preflightCallMap[RichStreamResponse] { preflighted =>
+          Option(head.get()) match {
+            case Some(ResponseHead(code, headers, None)) =>
               SimpleRichStreamResponse(
                 StatusData(code, ""),
                 headers,
                 Some(preflighted.collect { case ResponseChunk(bytes) => bytes })
               )
-            )
-          case Some(ResponseHead(code, headers, Some(errorBody))) =>
-            // the stream ended with its head: run it out, releasing what it held
-            preflighted.runDrainCall.map(_ =>
+            case Some(ResponseHead(code, headers, Some(errorBody))) =>
+              // the stream ended with its head: run it out, releasing what it held (not waited
+              // for - the response is complete)
+              preflighted.run(_ => ())
               SimpleRichStreamResponse(StatusData(code, errorBody), headers, None)
-            )
-          case None =>
-            // an engine that broke the contract: release the run, fail the call
-            preflighted.run(_ => ()).cancel()
-            AsyncCall.failed[RichStreamResponse](
-              new CequenceWSException(s"$owner: a response stream without its head.")
-            )
-        }
-      }
-    }
-
-    recover match {
-      case None => call
-      case Some(pf) =>
-        call.recoverWith {
-          case e if pf.isDefinedAt(e) =>
-            Try(pf(e)) match {
-              case Success(recovered) =>
-                fromParts(() => buffered(recovered, acceptable), acceptable, None, owner)
-              case Failure(failure) => AsyncCall.failed[RichStreamResponse](failure)
-            }
-        }
+            case None =>
+              // an engine that broke the contract: release the run, fail the call
+              preflighted.run(_ => ()).cancel()
+              throw new CequenceWSException(s"$owner: a response stream without its head.")
+          }
+        }(recovery)
     }
   }
 
