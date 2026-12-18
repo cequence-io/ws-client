@@ -81,13 +81,16 @@ private[wsclient] final case class RunStream[A, S](
 }
 
 /**
- * `stream.preflightCall` of a stream that is not a native preflight: the neutral interpreter's
- * preflight, cancelled with the run (which aborts the request).
+ * `stream.preflightCallMap(f)(recovery)` of a stream that is not a native preflight: the
+ * neutral interpreter's preflight, cancelled with the run (which aborts the request). One
+ * leaf, not three nodes: no step in between, or after `f`, may drop the preflighted stream.
  */
-private[wsclient] final case class RunPreflight[A](
-  stream: AsyncStream[A]
-) extends CallLeaf[AsyncStream[A]] {
-  def compileLeaf(c: CallCompiler): c.R[AsyncStream[A]] = c.runPreflight(stream)
+private[wsclient] final case class RunPreflight[A, B](
+  stream: AsyncStream[A],
+  f: AsyncStream[A] => B,
+  recovery: PartialFunction[Throwable, AsyncCall[B]]
+) extends CallLeaf[B] {
+  def compileLeaf(c: CallCompiler): c.R[B] = c.runPreflightMap(stream, f, recovery)
 }
 
 /** `scheduler` is the neutral interpreter's timer; a native backend uses its own clock. */
@@ -225,6 +228,20 @@ private[wsclient] trait CallCompiler {
   /** The preflight of a stream that is not natively preflighted (`RunPreflight`). */
   def runPreflight[A](stream: AsyncStream[A]): R[AsyncStream[A]]
 
+  /**
+   * `runPreflight` with `f` applied, and a failure recovered, where the stream is handed over
+   * (`AsyncStream.preflightCallMap`, since 1.4.0).
+   */
+  def runPreflightMap[A, B](
+    stream: AsyncStream[A],
+    f: AsyncStream[A] => B,
+    recovery: PartialFunction[Throwable, AsyncCall[B]]
+  ): R[B] =
+    recover[B](
+      map(runPreflight(stream), f),
+      e => recovery.applyOrElse(e, (e: Throwable) => FailedCall(e))
+    )
+
   def traverse[A, B](
     items: immutable.Iterable[A],
     parallelism: Int,
@@ -325,7 +342,7 @@ private[wsclient] object CallCompiler {
     case _: FromFutureCall[_]            => "future"
     case NativeCallLeaf(native)          => s"native(${native.backend})"
     case _: RunStream[_, _]              => "runStream"
-    case _: RunPreflight[_]              => "runPreflight"
+    case _: RunPreflight[_, _]           => "runPreflight"
     case SleepCall(duration, _)          => s"sleep($duration)"
     case TraverseCall(_, parallelism, _) => s"traverse(parallelism = $parallelism)"
   }

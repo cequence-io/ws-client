@@ -1,11 +1,16 @@
 package io.cequence.wsclient.stream
 
-import io.cequence.wsclient.domain.CequenceWSException
+import io.cequence.wsclient.domain.{
+  CequenceWSException,
+  ResponseHead,
+  ResponsePart,
+  RichStreamResponses
+}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import java.util.concurrent.{CancellationException, ConcurrentLinkedQueue}
+import java.util.concurrent.{CancellationException, ConcurrentLinkedQueue, Flow}
 import scala.collection.JavaConverters._
 import scala.concurrent.{Future, Promise}
 import scala.util.Try
@@ -396,6 +401,61 @@ class CallStreamsSpec extends AnyWordSpec with Matchers with StreamTestSupport {
 
       Try(await(running.result)).failed.get shouldBe a[CancellationException]
       publisher.subscriptions.get shouldBe 0
+    }
+  }
+
+  "execStreamRichCall on the Future interpreter" should {
+
+    "deliver its response or cancel the request, cancelled at any step" in {
+      // the run's tasks one by one, cancelled before task number `at`: whether it got that far
+      def cancelledAt(at: Int): Boolean = {
+        val queue = new ConcurrentLinkedQueue[Runnable]()
+        val manual = new scala.concurrent.ExecutionContext {
+          override def execute(task: Runnable): Unit = { queue.add(task); () }
+          override def reportFailure(cause: Throwable): Unit = ()
+        }
+        // synchronous, so that every step is a task of the queue: the head, then nothing -
+        // only a cancel ends it
+        val subscribed = new AtomicInteger()
+        val cancelled = new AtomicInteger()
+        val publisher = new Flow.Publisher[ResponsePart] {
+          override def subscribe(subscriber: Flow.Subscriber[_ >: ResponsePart]): Unit = {
+            subscribed.incrementAndGet()
+            val sent = new AtomicInteger()
+            subscriber.onSubscribe(new Flow.Subscription {
+              override def request(n: Long): Unit =
+                if (sent.getAndIncrement() == 0)
+                  subscriber.onNext(ResponseHead(200, Map.empty, None))
+              override def cancel(): Unit = { cancelled.set(1); () }
+            })
+          }
+        }
+        val running = RichStreamResponses
+          .fromParts(
+            () => AsyncStream.fromPublisher(() => publisher),
+            _ == 200,
+            Some { case e: IllegalArgumentException => throw e },
+            "test"
+          )(manual)
+          .run()(manual)
+
+        var step = 0
+        var task = queue.poll()
+        while (task != null) {
+          step += 1
+          if (step == at) running.cancel()
+          task.run()
+          task = queue.poll()
+        }
+        withClue(s"cancelled before task $at: ") {
+          running.result.isCompleted shouldBe true
+          if (running.result.value.exists(_.isFailure))
+            cancelled.get shouldBe subscribed.get
+        }
+        step >= at
+      }
+
+      Iterator.from(1).takeWhile(cancelledAt).size should be > 2
     }
   }
 }

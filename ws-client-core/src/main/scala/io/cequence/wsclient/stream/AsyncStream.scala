@@ -357,12 +357,27 @@ abstract class AsyncStream[+A] private[wsclient] () {
    * yields a stream where that matters, but the request that delivers its head (`execXRich`).
    */
   def preflightCall: AsyncCall[AsyncStream[A]] =
+    preflightCallMap[AsyncStream[A]](identity)()
+
+  /**
+   * `preflightCall.map(f).recoverWith(recovery)` as ONE step where the stream is handed over:
+   * an interrupt finds either the stream not handed over yet - it is released - or the call
+   * completed with `f`'s value. (An operator after `preflightCall` is a step of its own, also
+   * a recovery that has nothing to recover: an interrupt there drops the stream and leaves its
+   * request open.) `f` must not block, and releases the stream itself if it throws. A value of
+   * `recovery` holds no request: it may be dropped.
+   */
+  private[wsclient] def preflightCallMap[B](
+    f: AsyncStream[A] => B
+  )(
+    recovery: PartialFunction[Throwable, AsyncCall[B]] = PartialFunction.empty
+  ): AsyncCall[B] =
     AsyncCall.defer(
       StreamCompiler.leafOf(this) match {
         case Native(leaf: NativePreflight) =>
-          leaf.preflightCall(this)
+          leaf.preflightCallMap(this, f, recovery)
         case _ =>
-          RunPreflight(this)
+          RunPreflight(this, f, recovery)
       }
     )
 
@@ -577,6 +592,11 @@ object AsyncStream {
     Emits(new PerRunIterable(create))
 
   def failed[A](error: Throwable): AsyncStream[A] = FailedStream(error)
+
+  // the stream `build` makes (now, not per run), or a failed one if it throws
+  private[wsclient] def orFailed[A](build: => AsyncStream[A]): AsyncStream[A] =
+    try build
+    catch { case NonFatal(e) => failed(e) }
 
   /** `thunk` is evaluated once per run - the place for per-run state. */
   def defer[A](thunk: => AsyncStream[A]): AsyncStream[A] = Defer(() => thunk)

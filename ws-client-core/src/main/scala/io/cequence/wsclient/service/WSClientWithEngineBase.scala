@@ -1094,10 +1094,10 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
   ): AsyncCall[Option[AsyncStream[Bytes]]] =
     engine match {
       case streaming: WSClientOutputStreamCore =>
-        AsyncCall
-          .defer(
-            streaming
-              .execRawAsyncStream(
+        AsyncCall.defer(
+          AsyncStream
+            .orFailed(
+              streaming.execRawAsyncStream(
                 site,
                 endPoint.toString,
                 method,
@@ -1106,16 +1106,17 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
                 paramTuplesToStrings(downloadBody(method, bodyParams)),
                 extraHeaders
               )
-              .preflightCall
-          )
-          .transform[Option[AsyncStream[Bytes]]] {
-            case Success(stream) =>
-              Success(Some(stream.mapError(mapHttpStatusErrors)))
-            case Failure(e: CequenceWSHttpStatusException) if e.statusCode == 404 =>
-              Success(None)
-            case Failure(e) =>
-              Failure(mapHttpStatusErrors.applyOrElse(e, identity[Throwable]))
-          }
+            )
+            // one step with the preflight: an interrupt after it would drop the stream
+            .preflightCallMap[Option[AsyncStream[Bytes]]](stream =>
+              Some(stream.mapError(mapHttpStatusErrors))
+            ) {
+              case e: CequenceWSHttpStatusException if e.statusCode == 404 =>
+                AsyncCall.successful(None)
+              case e =>
+                AsyncCall.failed(mapHttpStatusErrors.applyOrElse(e, identity[Throwable]))
+            }
+        )
       case _ =>
         bufferedDownloadCall(
           endPoint,

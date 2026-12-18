@@ -28,6 +28,20 @@ private[wsclient] trait NativePreflight {
    */
   def preflightCall[A](stream: AsyncStream[A]): AsyncCall[AsyncStream[A]] =
     AsyncCall.future(preflight(stream))
+
+  /**
+   * `preflightCall` with `f` applied to the stream, and a failure recovered
+   * (`AsyncStream.preflightCallMap`). The default suits a backend whose calls run on the
+   * neutral interpreter (no cancel is looked at in a `map` or a recovery that passes a value
+   * on); one whose fibers can be interrupted between two steps overrides it, to do both before
+   * the stream is handed over.
+   */
+  def preflightCallMap[A, B](
+    stream: AsyncStream[A],
+    f: AsyncStream[A] => B,
+    recovery: PartialFunction[Throwable, AsyncCall[B]]
+  ): AsyncCall[B] =
+    preflightCall(stream).map(f).recoverWith(recovery)
 }
 
 private[wsclient] object NativePreflight {
