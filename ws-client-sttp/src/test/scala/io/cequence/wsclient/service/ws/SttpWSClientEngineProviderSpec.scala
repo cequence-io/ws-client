@@ -1,5 +1,6 @@
 package io.cequence.wsclient.service.ws
 
+import scala.concurrent.ExecutionContext
 import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
 import io.cequence.wsclient.domain.{
   CequenceWSException,
@@ -32,7 +33,7 @@ import sttp.client4.{basicRequest, SttpClientException}
 import sttp.model.Uri
 
 import java.io.{File, PrintWriter, StringWriter}
-import java.net.{InetSocketAddress, ServerSocket}
+import java.net.InetSocketAddress
 import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.util.Try
@@ -45,6 +46,61 @@ class SttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
   private val expectedEngineId = "sttp"
 
   s"$expectedEngineId provider" should {
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
+    "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers
+          .restrictedHeaders(engine) shouldBe a[Right[_, _]]
+      finally engine.close()
+    }
+
+    "drop the restricted headers on copies of its own backend, never on a caller's backend" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      val copy = engine.copy()
+      try
+        io.cequence.wsclient.testkit.TestServers
+          .restrictedHeaders(copy) shouldBe a[Right[_, _]]
+      finally {
+        copy.close()
+        engine.close()
+      }
+
+      // a caller-supplied backend is used as given: java.net.http itself refuses the header
+      val callerBackend = SttpWSClientEngine.buildBackend(TransportSettings())
+      val callers =
+        SttpWSClientEngine(TransportSettings())(callerBackend, ExecutionContext.global)
+      try
+        io.cequence.wsclient.testkit.TestServers.restrictedHeaders(callers) match {
+          case Left(problem) => problem.toLowerCase should include("restricted")
+          case Right(host)   => fail(s"the caller's backend was filtered (host: $host)")
+        }
+      finally callers.close()
+    }
+
+    "keep a buffered response's raw bytes (Response.bytes)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try {
+        val (intact, latin1) = io.cequence.wsclient.testkit.TestServers.bufferedBytes(engine)
+        intact shouldBe true
+        info(s"Latin-1 text decoded as: $latin1")
+      } finally engine.close()
+    }
 
     "be discovered via ServiceLoader with the expected id and capabilities" in {
       val providers = WSClientEngineRegistry.providers
@@ -96,6 +152,65 @@ class SttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try queryEncoding(engine) shouldBe QueryEncoding.expected
       finally engine.close()
+    }
+
+    "send every value of a repeated header name" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.repeatedHeaders(engine) shouldBe
+          Seq("first-2025-01-01", "second", "third")
+      finally engine.close()
+    }
+
+    "let a per-call Content-Type and Accept-Encoding override, not join" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.headerOverrides(engine) shouldBe
+          (Seq("application/x-www-form-urlencoded") -> Seq("identity"))
+      finally engine.close()
+    }
+
+    "describe a refused connection and an unresolvable host" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.connectionFailures(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "never put a caller-supplied line break on the wire (no header or request injection)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.lineBreakInjection(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "keep the site's credentials out of the CONNECT request to a proxy" in {
+      val head = io.cequence.wsclient.testkit.TestServers.connectRequestHead(settings =>
+        WSClientEngineRegistry(settings, Some(expectedEngineId))
+      )
+      head should startWith("CONNECT ")
+      head should not include "connect-secret-token"
+      head should not include "connect-secret-key"
+    }
+
+    "give the same responses, status handling and failures through its calls (AsyncCall)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.callTwins(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "honor the rich-request contract (any method and body)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            io.cequence.wsclient.testkit.RichRequestContract.expectedBuffered
+          ) shouldBe empty
+      finally engine.close()
+    }
+
+    "be discovered and work on a thread whose context class loader cannot see ws-client" in {
+      io.cequence.wsclient.testkit.TestServers
+        .foreignContextClassLoader(expectedEngineId) shouldBe empty
     }
 
     "fail a call whose response stalls after the headers within the request / read timeout" in {
@@ -320,11 +435,7 @@ class SttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       timeout shouldBe a[CequenceWSTimeoutException]
       assertRedacted(timeout)
 
-      val closedPort = {
-        val socket = new ServerSocket(0)
-        try socket.getLocalPort
-        finally socket.close()
-      }
+      val closedPort = io.cequence.wsclient.testkit.TestServers.closedPort()
       val refused = failureOf(s"http://localhost:$closedPort")
       // the sttp wrapper used to surface raw - now a CequenceWSException with the cause below it
       refused.getClass shouldBe classOf[CequenceWSException]

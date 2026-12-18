@@ -1,0 +1,14 @@
+--- a/CallTraverse.tla
++++ b/CallTraverse.tla
+@@ -71,9 +71,8 @@
+      else
+        added := FALSE;
+      end if;
+-LA2: if added then
+-       \* Upper bound on callback effects: a started child can build its call, unless cancelled first.
+-       callbacks := callbacks \cup {idx};
++LA2: callbacks := callbacks \cup {idx};  \* evaluate even a rejected item's callback
++     if added then
+        started[idx] := TRUE;
+      end if;
+ LA3: return;

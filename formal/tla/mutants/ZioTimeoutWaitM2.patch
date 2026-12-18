@@ -1,0 +1,11 @@
+--- a/ZioTimeoutWait.tla
++++ b/ZioTimeoutWait.tla
+@@ -27,7 +27,7 @@
+ begin
+ Signal: either
+           await self \in live;
+-          if decision = "open" then decision := self; end if;
++          decision := self;
+           live := live \ {self};
+         or
+           await returned;

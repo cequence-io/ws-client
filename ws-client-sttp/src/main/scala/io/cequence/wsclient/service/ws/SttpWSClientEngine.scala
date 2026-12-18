@@ -3,12 +3,14 @@ package io.cequence.wsclient.service.ws
 import io.cequence.wsclient.domain._
 import io.cequence.wsclient.service.WSClientEngine
 import io.cequence.wsclient.service.spi.TransportSettings
+import io.cequence.wsclient.stream.Bytes
 import play.api.libs.json.{JsValue, Json}
 import sttp.client4._
 import sttp.client4.httpclient.HttpClientFutureBackend
 import sttp.model.{MediaType, Method, Uri}
 
 import java.io.File
+import java.nio.charset.Charset
 import java.net.UnknownHostException
 import java.nio.channels.UnresolvedAddressException
 import java.util.concurrent.TimeoutException
@@ -40,11 +42,24 @@ import scala.concurrent.{ExecutionContext, Future}
  */
 final class SttpWSClientEngine private[ws] (
   private[ws] val backend: Backend[Future],
-  override val transportSettings: TransportSettings
+  override val transportSettings: TransportSettings,
+  // sttp on its own java.net.http backend (the provider, copy): drop the headers java.net.http
+  // refuses, and check that the JDK's TLS can start. A caller-supplied backend is never
+  // filtered nor checked - its HTTP client and its TLS are the caller's (Netty on OpenSSL,
+  // OkHttp on Conscrypt, a stub)
+  ownJdkBackend: Boolean
 )(
   implicit override protected val ec: ExecutionContext
 ) extends WSClientEngine
     with EngineSupport {
+
+  // the 1.1.x constructor (binary compatibility): a caller-supplied backend
+  private[ws] def this(
+    backend: Backend[Future],
+    transportSettings: TransportSettings
+  )(
+    implicit ec: ExecutionContext
+  ) = this(backend, transportSettings, false)
 
   // the copy always builds its own OWNED backend from the given settings (via
   // SttpWSClientEngine.buildBackend) and closes it independently of this engine - the
@@ -58,7 +73,8 @@ final class SttpWSClientEngine private[ws] (
   ): SttpWSClientEngine =
     new SttpWSClientEngine(
       SttpWSClientEngine.buildBackend(transportSettings),
-      transportSettings
+      transportSettings,
+      ownJdkBackend = true
     )(ec)
 
   // sttp maps only the request timeout (per request); a partially-specified Timeouts falls
@@ -345,9 +361,25 @@ final class SttpWSClientEngine private[ws] (
     requestContext: WsRequestContext,
     extraHeaders: Seq[(String, String)]
   ) = {
-    val withHeaders = (requestContext.authHeaders ++ extraHeaders).foldLeft(basicRequest) {
-      case (request, (key, value)) => request.header(key, value)
-    }
+    // the engine's own backend runs on java.net.http, which refuses Host, Connection,
+    // Content-Length, Expect, Upgrade from a caller; a caller-supplied backend gets every header
+    val allHeaders = requestContext.authHeaders ++ extraHeaders
+    val headers =
+      if (ownJdkBackend) JdkRestrictedHeaders.filter(allHeaders) else allHeaders
+    // a name the caller repeats (e.g. Anthropic's one `anthropic-beta` line per flag) keeps
+    // every value - up to 1.2.0 (sttp's default Replace) only the last one went out. A name's
+    // FIRST caller value still replaces what basicRequest pre-sets (Accept-Encoding), and
+    // Content-Type, a single-valued field, keeps last-wins as on jdk / pekko-http (sttp's JDK
+    // backend would send only the first): a per-call value overrides the site's
+    val (withHeaders, _) =
+      headers.foldLeft((basicRequest, Set.empty[String])) {
+        case ((request, seen), (key, value)) =>
+          val name = key.toLowerCase(java.util.Locale.ROOT)
+          val onDuplicate =
+            if (seen(name) && name != "content-type") DuplicateHeaderBehavior.Add
+            else DuplicateHeaderBehavior.Replace
+          (request.header(key, value, onDuplicate), seen + name)
+      }
 
     withHeaders
       .readTimeout(requestTimeoutMs.millis)
@@ -357,13 +389,13 @@ final class SttpWSClientEngine private[ws] (
       .response(asStringAlways)
   }
 
-  // the body as a String (charset from Content-Type, else UTF-8 - as asStringAlways), read
+  // the body bytes and their charset (from Content-Type, else UTF-8 - as asStringAlways), read
   // under the request deadline: java.net.http's HttpRequest.timeout (sttp's readTimeout) stops
   // at the response headers. At the deadline the stream is closed - which unblocks the read
   // and makes java.net.http close the connection - and the call fails with an
   // HttpTimeoutException (-> CequenceWSTimeoutException). sttp evaluates the function in a
   // plain Future: the read is marked `blocking` here
-  private def asStringWithDeadline(deadlineNanos: Long): ResponseAs[String] =
+  private def asBytesWithDeadline(deadlineNanos: Long): ResponseAs[(Array[Byte], Charset)] =
     asInputStreamAlways { stream =>
       val expired = new java.util.concurrent.atomic.AtomicBoolean(false)
       val timer = EngineSupport.deadlineScheduler.schedule(
@@ -391,8 +423,17 @@ final class SttpWSClientEngine private[ws] (
         bytes,
         metadata
       ) =>
-        new String(bytes, SttpWSClientEngine.charsetOf(metadata.contentType))
+        (bytes, SttpWSClientEngine.charsetOf(metadata.contentType))
     }
+
+  // sttp parses and re-renders the URL: the wire form is sttp's rendering of it
+  override def wireUrl(
+    site: SiteBinding,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil
+  ): String =
+    uri(site, site.requestContextFn(), endPoint, endPointParam, params).toString
 
   private def uri(
     site: SiteBinding,
@@ -411,11 +452,60 @@ final class SttpWSClientEngine private[ws] (
     Uri.unsafeParse(site.createURL(Some(endPoint), endPointParam)).addParams(definedParams: _*)
   }
 
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      scala.util.Try(
+        withRequestBody(
+          request(site, Method(m), endPoint, endPointParam, params, extraHeaders),
+          body
+        )
+      ) match {
+        case scala.util.Success(built) =>
+          execRequest(site, built, Some(endPoint), acceptableStatusCodes)
+        case scala.util.Failure(e) => Future.failed(e)
+      }
+    }
+
+  // an `execRich` body: JSON as every JSON body; text and bytes unchanged, with their type
+  // unless the caller sent one
+  private def withRequestBody(
+    request: Request[String],
+    body: RequestBody
+  ): Request[String] = body match {
+    case RequestBody.Empty      => request
+    case RequestBody.Json(json) => withJsonBody(request, json)
+    case RequestBody.Text(text, mediaType) =>
+      withBytesBody(request, Bytes.utf8(text), mediaType)
+    case RequestBody.Binary(data, mediaType) => withBytesBody(request, data, mediaType)
+  }
+
+  private def withBytesBody(
+    request: Request[String],
+    bytes: Bytes,
+    mediaType: String
+  ): Request[String] = {
+    val withBody = request.body(RequestBody.wholeArray(bytes))
+    if (request.header("Content-Type").isDefined) withBody else withBody.contentType(mediaType)
+  }
+
+  // application/json unless the caller sent a Content-Type (as on the other engines)
   private def withJsonBody(
     request: Request[String],
     body: JsValue
-  ): Request[String] =
-    request.body(Json.stringify(body)).contentType(MediaType.ApplicationJson)
+  ): Request[String] = {
+    val withBody = request.body(renderJsonBody(body))
+    if (request.header("Content-Type").isDefined) withBody
+    else withBody.contentType(MediaType.ApplicationJson)
+  }
 
   private def withMultipartBody(
     request: Request[String],
@@ -479,18 +569,39 @@ final class SttpWSClientEngine private[ws] (
     endPointForLogging: Option[String],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] =
+    // on its own backend (java.net.http, on the JVM's default TLS context) an https request in
+    // a JVM whose TLS cannot start fails here, with the cause named - offered to the site's
+    // recoverErrors like a failure of the send
+    (if (ownJdkBackend) TlsPreflight.failureFor(request.uri.toString, defaultContext = true)
+     else None) match {
+      case Some(tlsFailure) =>
+        Future
+          .failed[RichResponse](tlsFailure)
+          .recover(recoverErrors(site)(serviceAndEndpoint(site, endPointForLogging)))
+      case None => send(site, request, endPointForLogging, acceptableStatusCodes)
+    }
+
+  private def send(
+    site: SiteBinding,
+    request: Request[String],
+    endPointForLogging: Option[String],
+    acceptableStatusCodes: Seq[Int]
+  ): Future[RichResponse] =
     request
-      .response(asStringWithDeadline(System.nanoTime() + requestTimeoutMs * 1000000L))
+      .response(asBytesWithDeadline(System.nanoTime() + requestTimeoutMs * 1000000L))
       .send(backend)
       .map { rawResponse =>
+        // the text decoded as before, the raw bytes kept where they differ (binary-safe `bytes`)
+        val (bytes, charset) = rawResponse.body
+        val body = ResponseBodies(bytes, charset, serviceName(site), endPointForLogging)
         val response =
           if (acceptableStatusCodes.contains(rawResponse.code.code))
-            Some(StringBackedResponse(rawResponse.body, serviceName(site), endPointForLogging))
+            Some(body)
           else None
 
         SimpleRichResponse(
           response,
-          status = StatusData(rawResponse.code.code, rawResponse.body),
+          status = StatusData(rawResponse.code.code, body.string),
           headers = rawResponse.headers.groupBy(_.name).map { case (name, headers) =>
             name -> headers.map(_.value)
           }
@@ -532,7 +643,12 @@ object SttpWSClientEngine {
       )
     }.getOrElse(optionsWithTimeout)
 
-    HttpClientFutureBackend(options)
+    // the backend builds a java.net.http HttpClient, which on Java 21+ initializes TLS: a JVM
+    // whose TLS cannot start fails it with a LinkageError - an exception instead
+    try HttpClientFutureBackend(options)
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("create the HTTP client", e)
+    }
   }
 
   // sttp's SttpClientException message is "Exception when sending request: <method> <uri>" -
@@ -552,10 +668,11 @@ object SttpWSClientEngine {
       .flatMap(name => scala.util.Try(java.nio.charset.Charset.forName(name)).toOption)
       .getOrElse(java.nio.charset.StandardCharsets.UTF_8)
 
+  // the transport cause as every engine describes a failure (ThrowableUtil.describe: its first
+  // message down the chain, else the chain's class names) - never `e` itself, whose sttp
+  // wrapper message carries the URI
   private def describe(e: Throwable): String =
-    transportCause(e)
-      .map(cause => Option(cause.getMessage).getOrElse(cause.getClass.getName))
-      .getOrElse(e.getClass.getName)
+    transportCause(e).map(ThrowableUtil.describe).getOrElse(e.getClass.getName)
 
   private[ws] def defaultRecoverErrors: String => PartialFunction[Throwable, RichResponse] = {
     (serviceEndPointName: String) =>

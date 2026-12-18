@@ -8,6 +8,7 @@ import io.cequence.wsclient.service.spi.{
   TransportSettings,
   WSClientEngineRegistry
 }
+import io.cequence.wsclient.testkit.UnbuildableRequestContract
 import io.cequence.wsclient.testkit.TestServers.{
   CookieIsolation,
   cookieIsolation,
@@ -81,6 +82,48 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
   s"$expectedEngineId provider" should {
 
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
+    "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers
+          .restrictedHeaders(engine) shouldBe a[Right[_, _]]
+      finally engine.close()
+    }
+
+    "bound a non-JSON body in the json error message, keeping the cause" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.nonJsonBodyError(engine) match {
+          case Right(messageLength) => messageLength should be < 1000
+          case Left(problem)        => fail(problem)
+        }
+      finally engine.close()
+    }
+
+    "keep a buffered response's raw bytes (Response.bytes)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try {
+        val (intact, latin1) = io.cequence.wsclient.testkit.TestServers.bufferedBytes(engine)
+        intact shouldBe true
+        info(s"Latin-1 text decoded as: $latin1")
+      } finally engine.close()
+    }
+
     "be discovered via ServiceLoader with the expected id and capabilities" in {
       val providers = WSClientEngineRegistry.providers
 
@@ -144,6 +187,60 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try queryEncoding(engine) shouldBe QueryEncoding.expected
       finally engine.close()
+    }
+
+    "send every value of a repeated header name" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.repeatedHeaders(engine) shouldBe
+          Seq("first-2025-01-01", "second", "third")
+      finally engine.close()
+    }
+
+    "let a per-call Content-Type and Accept-Encoding override, not join" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.headerOverrides(engine) shouldBe
+          (Seq("application/x-www-form-urlencoded") -> Seq("identity"))
+      finally engine.close()
+    }
+
+    "fail a request it cannot build with that failure itself, the URL never in it" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try UnbuildableRequestContract.problems(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "describe a refused connection and an unresolvable host" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.connectionFailures(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "never put a caller-supplied line break on the wire (no header or request injection)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.lineBreakInjection(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "keep the site's credentials out of the CONNECT request to a proxy" in {
+      val head = io.cequence.wsclient.testkit.TestServers.connectRequestHead(settings =>
+        WSClientEngineRegistry(settings, Some(expectedEngineId))
+      )
+      head should startWith("CONNECT ")
+      head should not include "connect-secret-token"
+      head should not include "connect-secret-key"
+    }
+
+    "give the same responses, status handling and failures through its calls (AsyncCall)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.callTwins(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "be discovered and work on a thread whose context class loader cannot see ws-client" in {
+      io.cequence.wsclient.testkit.TestServers
+        .foreignContextClassLoader(expectedEngineId) shouldBe empty
     }
 
     "fail a call whose response stalls after the headers within the request / read timeout" in {
@@ -388,6 +485,8 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted an untrusted certificate (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       } finally
         engine.close()
     }
@@ -407,6 +506,8 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             fail(s"accepted a certificate that does not name the host (negotiated $protocol)")
         }
         attempt.served shouldBe 0
+        // the client rejected the certificate the server presented - not a server-side failure
+        attempt.certificatePicks should be > 0
       }
     }
 

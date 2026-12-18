@@ -9,22 +9,35 @@ import com.sun.net.httpserver.{
   HttpsParameters,
   HttpsServer
 }
-import io.cequence.wsclient.domain.{SiteBinding, WsRequestContext}
+import io.cequence.wsclient.domain.{RichResponse, SiteBinding, WsRequestContext}
 import io.cequence.wsclient.service.{WSClientEngine, WSClientOutputStreamCore}
 import io.cequence.wsclient.service.spi.{TransportSettings, WSClientEngineRegistry}
 import io.cequence.wsclient.service.ws.Timeouts
+import io.cequence.wsclient.stream.AsyncCall
 import play.api.libs.json.{JsValue, Json}
 
 import java.io.File
-import java.net.{InetSocketAddress, ServerSocket, URLDecoder}
+import java.net.{InetSocketAddress, ServerSocket, Socket, URL, URLClassLoader, URLDecoder}
 import java.nio.file.Files
-import java.security.KeyStore
+import java.security.{KeyStore, Principal, PrivateKey}
+import java.security.cert.X509Certificate
 import java.util.concurrent.{Executors, ThreadFactory, TimeoutException}
-import java.util.concurrent.atomic.AtomicInteger
-import javax.net.ssl.{KeyManagerFactory, SSLContext}
-import scala.concurrent.{Await, ExecutionContext}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import javax.net.ssl.{
+  KeyManager,
+  KeyManagerFactory,
+  SSLContext,
+  SSLEngine,
+  SSLParameters,
+  SSLServerSocket,
+  SSLSocket,
+  TrustManager,
+  X509ExtendedKeyManager
+}
+import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
+import scala.util.control.NonFatal
 
 /**
  * Embedded servers and TLS fixtures for the engine specs (test-only module, never published).
@@ -246,14 +259,20 @@ object TestServers {
     contexts: (String, HttpExchange => Unit)*
   )(
     test: Int => T
+  ): T = tlsServer(keyStore, protocols, () => ())(contexts)(test)
+
+  // `onPick` runs whenever the server picks its certificate - in TLS 1.3 only once the
+  // handshake got that far (a protocol, a cipher and a key exchange agreed)
+  private def tlsServer[T](
+    keyStore: TestKeyStore,
+    protocols: Seq[String],
+    onPick: () => Unit
+  )(
+    contexts: Seq[(String, HttpExchange => Unit)]
+  )(
+    test: Int => T
   ): T = {
-    val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm)
-    keyManagers.init(
-      KeyStore.getInstance(keyStore.file, keyStore.password.toCharArray),
-      keyStore.password.toCharArray
-    )
-    val sslContext = SSLContext.getInstance("TLS")
-    sslContext.init(keyManagers.getKeyManagers, null, null)
+    val sslContext = tlsServerContext(keyStore, onPick)
 
     val server = HttpsServer.create(new InetSocketAddress(0), 0)
     server.setHttpsConfigurator(new HttpsConfigurator(sslContext) {
@@ -337,9 +356,18 @@ object TestServers {
       finally engine.close()
     }
 
+  /**
+   * @param served
+   *   how many requests reached the server
+   * @param certificatePicks
+   *   how often the server picked its certificate to present: a client-side rejection (an
+   *   untrusted certificate, a host name mismatch) needs at least one - with none the
+   *   handshake failed before the client saw a certificate
+   */
   final case class TlsAttempt(
     result: Either[Throwable, String],
-    served: Int
+    served: Int,
+    certificatePicks: Int
   )
 
   /**
@@ -363,7 +391,10 @@ object TestServers {
       tlsProtocol(exchange)
     }
 
-    withTlsServer(keyStore, serverProtocols)("/" -> countingTlsProtocol) { port =>
+    val picks = new AtomicInteger(0)
+    tlsServer(keyStore, serverProtocols, () => { picks.incrementAndGet(); () })(
+      Seq("/" -> countingTlsProtocol)
+    ) { port =>
       val request = engine
         .execGETRich(SiteBinding(s"https://$host:$port"), "tls")
         .map(engine.getResponseOrError)
@@ -373,7 +404,7 @@ object TestServers {
         .get
         .map(response => (response.json \ "protocol").as[String])
         .toEither
-      TlsAttempt(result, served.get)
+      TlsAttempt(result, served.get, picks.get)
     }
   }
 
@@ -390,6 +421,219 @@ object TestServers {
     implicit ec: ExecutionContext
   ): String =
     tlsAttempt(engine, keyStore, serverProtocols).result.fold(throw _, identity)
+
+  // a server-side SSLContext presenting the certificate in `keyStore`; `onPick` runs whenever
+  // the server picks it for a handshake
+  private def tlsServerContext(
+    keyStore: TestKeyStore,
+    onPick: () => Unit = () => ()
+  ): SSLContext = {
+    val keyManagers = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm)
+    keyManagers.init(
+      KeyStore.getInstance(keyStore.file, keyStore.password.toCharArray),
+      keyStore.password.toCharArray
+    )
+    val delegate = keyManagers.getKeyManagers.collectFirst { case m: X509ExtendedKeyManager =>
+      m
+    }.get
+    val picking: KeyManager = new X509ExtendedKeyManager {
+      override def getClientAliases(
+        keyType: String,
+        issuers: Array[Principal]
+      ): Array[String] = delegate.getClientAliases(keyType, issuers)
+      override def chooseClientAlias(
+        keyType: Array[String],
+        issuers: Array[Principal],
+        socket: Socket
+      ): String = delegate.chooseClientAlias(keyType, issuers, socket)
+      override def getServerAliases(
+        keyType: String,
+        issuers: Array[Principal]
+      ): Array[String] = delegate.getServerAliases(keyType, issuers)
+      override def chooseServerAlias(
+        keyType: String,
+        issuers: Array[Principal],
+        socket: Socket
+      ): String = {
+        onPick()
+        delegate.chooseServerAlias(keyType, issuers, socket)
+      }
+      // the SSLEngine twins (HttpsServer runs an SSLEngine): X509ExtendedKeyManager's defaults
+      // return null - no certificate, so every handshake would fail on the server
+      override def chooseEngineClientAlias(
+        keyType: Array[String],
+        issuers: Array[Principal],
+        engine: SSLEngine
+      ): String = delegate.chooseEngineClientAlias(keyType, issuers, engine)
+      override def chooseEngineServerAlias(
+        keyType: String,
+        issuers: Array[Principal],
+        engine: SSLEngine
+      ): String = {
+        onPick()
+        delegate.chooseEngineServerAlias(keyType, issuers, engine)
+      }
+      override def getCertificateChain(alias: String): Array[X509Certificate] =
+        delegate.getCertificateChain(alias)
+      override def getPrivateKey(alias: String): PrivateKey = delegate.getPrivateKey(alias)
+    }
+    val sslContext = SSLContext.getInstance("TLS")
+    sslContext.init(Array(picking), null, null)
+    sslContext
+  }
+
+  /**
+   * The hybrid post-quantum TLS 1.3 key exchange: ML-KEM-768 combined with X25519. JDK 27 and
+   * JDK 25 from 25.0.5 (the JEP 527 backport) implement it and offer it first by default.
+   */
+  val X25519MLKEM768 = "X25519MLKEM768"
+
+  /**
+   * Whether this JVM's TLS implements the key exchange `group` (e.g. [[X25519MLKEM768]]). Read
+   * from a throwaway `SSLContext`, never `SSLContext.getDefault`, which would initialize the
+   * JVM-wide default context.
+   */
+  def tlsSupportsGroup(group: String): Boolean =
+    Try {
+      val context = SSLContext.getInstance("TLS")
+      context.init(null, Array.empty[TrustManager], null)
+      val groups = classOf[SSLParameters]
+        .getMethod("getNamedGroups")
+        .invoke(context.getSupportedSSLParameters)
+        .asInstanceOf[Array[String]]
+      groups != null && groups.contains(group)
+    }.getOrElse(false)
+
+  /**
+   * Restricts `parameters` to the key exchange `groups`. `SSLParameters.setNamedGroups` is a
+   * JDK 20 API and the build compiles on JDK 17, so it is called by reflection; fails on an
+   * older JDK.
+   */
+  def setNamedGroups(
+    parameters: SSLParameters,
+    groups: Seq[String]
+  ): Unit = {
+    classOf[SSLParameters]
+      .getMethod("setNamedGroups", classOf[Array[String]])
+      .invoke(parameters, groups.toArray.asInstanceOf[AnyRef])
+    ()
+  }
+
+  private val HandshakeCompleted = "handshake completed"
+
+  /**
+   * What a GET to a TLS 1.3 server that accepts ONLY the key exchange `group` came to:
+   * `client` is the request's outcome, `server` how each handshake the server saw ended, and
+   * `certificatePicks` how often the server picked its certificate. The JDK's server picks it
+   * only once it agreed on a key exchange group with the client - never when they have none in
+   * common (checked by the probe's control in the jdk engine spec). The certificate is
+   * self-signed and never trusted: a client must not complete the handshake.
+   */
+  final case class KeyExchangeProbe(
+    group: String,
+    client: Either[Throwable, Any],
+    server: Seq[String],
+    certificatePicks: Int
+  ) {
+
+    /** The server found no group in common: the client did not offer `group`. */
+    def noCommonGroup: Boolean = server.exists(_.contains("No common named group"))
+
+    /** The handshake completed: the client accepted an UNTRUSTED certificate. */
+    def handshakeCompleted: Boolean = server.contains(HandshakeCompleted)
+
+    /** The server got past the key exchange - in `group`, the only one it accepts. */
+    def groupAgreed: Boolean = certificatePicks > 0 && !noCommonGroup
+
+    /**
+     * Right when the client and the server agreed on `group` (and the client did not accept
+     * the untrusted certificate); Left: what happened instead.
+     */
+    def verdict: Either[String, Unit] =
+      if (noCommonGroup)
+        Left(s"the client did not offer $group - server: ${server.mkString("; ")}")
+      else if (handshakeCompleted) Left("the client accepted an untrusted certificate")
+      else if (groupAgreed) Right(())
+      else Left(s"undecided - client: $client, server: ${server.mkString("; ")}")
+  }
+
+  /**
+   * One GET through `engine` to a TLS 1.3 server that accepts only the key exchange `group` -
+   * by default the post-quantum hybrid [[X25519MLKEM768]]; `verdict` is Right when the engine
+   * negotiated it. Needs a JDK whose TLS implements `group` ([[tlsSupportsGroup]]).
+   */
+  def keyExchangeProbe(
+    engine: WSClientEngine,
+    group: String = X25519MLKEM768
+  )(
+    implicit ec: ExecutionContext
+  ): KeyExchangeProbe =
+    keyExchangeProbeWith(group)(url =>
+      engine.execGETRich(SiteBinding(url), "tls").map(engine.getResponseOrError)
+    )
+
+  /** [[keyExchangeProbe]] for any client: `get` sends one GET to the given URL. */
+  def keyExchangeProbeWith(
+    group: String
+  )(
+    get: String => Future[Any]
+  ): KeyExchangeProbe = {
+    val picks = new AtomicInteger(0)
+    val serverSocket = tlsServerContext(
+      selfSignedKeyStore(),
+      () => { picks.incrementAndGet(); () }
+    ).getServerSocketFactory.createServerSocket(0).asInstanceOf[SSLServerSocket]
+    val parameters = serverSocket.getSSLParameters
+    parameters.setProtocols(Array("TLSv1.3"))
+    setNamedGroups(parameters, Seq(group))
+    serverSocket.setSSLParameters(parameters)
+
+    val accepted = new AtomicInteger(0)
+    val outcomes = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val acceptor = new Thread(new Runnable {
+      override def run(): Unit =
+        try
+          while (true) {
+            val socket = serverSocket.accept().asInstanceOf[SSLSocket]
+            accepted.incrementAndGet()
+            try {
+              socket.setSoTimeout(30000)
+              socket.startHandshake()
+              outcomes.add(HandshakeCompleted)
+              val out = socket.getOutputStream
+              out.write(
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(
+                  "US-ASCII"
+                )
+              )
+              out.flush()
+            } catch {
+              case NonFatal(e) => outcomes.add(s"${e.getClass.getSimpleName}: ${e.getMessage}")
+            } finally socket.close()
+          }
+        catch { case _: java.io.IOException => () } // the server socket was closed
+    })
+    acceptor.setDaemon(true)
+    acceptor.start()
+
+    try {
+      val client = Await
+        .ready(get(s"https://localhost:${serverSocket.getLocalPort}"), 30.seconds)
+        .value
+        .get
+        .toEither
+      // the server records how a handshake ended once the client is done with it: wait for
+      // every accepted connection
+      val deadline = System.nanoTime() + 10.seconds.toNanos
+      while (
+        (accepted.get == 0 || outcomes.size < accepted.get) && System.nanoTime() < deadline
+      ) Thread.sleep(10)
+      KeyExchangeProbe(group, client, outcomes.toArray(Array.empty[String]).toList, picks.get)
+    } finally {
+      serverSocket.close()
+      acceptor.join(5000)
+    }
+  }
 
   /**
    * What the requests of the [[cookieIsolation]] scenario carried in their `Cookie` header (""
@@ -986,6 +1230,107 @@ object TestServers {
   }
 
   /**
+   * Whether a buffered (non-streamed) GET of a binary body - every byte value, invalid UTF-8
+   * included - comes back intact through `Response.bytes`, and the text `Response.string`
+   * decodes from a Latin-1 body declared by its Content-Type charset (since 1.2.0).
+   */
+  def bufferedBytes(engine: io.cequence.wsclient.service.WSClientEngine): (Boolean, String) = {
+    val binary: Array[Byte] = (0 until 256).map(_.toByte).toArray ++
+      Array[Byte](0xc3.toByte, 0x28, 0xa0.toByte, 0xa1.toByte)
+    val latin1 = "caf" + 0xe9.toChar
+    def send(
+      exchange: HttpExchange,
+      bytes: Array[Byte],
+      contentType: String
+    ): Unit = {
+      exchange.getResponseHeaders.add("Content-Type", contentType)
+      exchange.sendResponseHeaders(200, bytes.length.toLong)
+      val out = exchange.getResponseBody
+      out.write(bytes)
+      out.close()
+    }
+    withServer(
+      "/binary" -> { (exchange: HttpExchange) =>
+        send(exchange, binary, "application/octet-stream")
+      },
+      "/latin1" -> { (exchange: HttpExchange) =>
+        send(exchange, latin1.getBytes("ISO-8859-1"), "text/plain; charset=ISO-8859-1")
+      }
+    ) { port =>
+      val site = SiteBinding(s"http://localhost:$port")
+      def get(endPoint: String) =
+        engine.getResponseOrError(Await.result(engine.execGETRich(site, endPoint), 30.seconds))
+      (get("binary").bytes.toArray.toSeq == binary.toSeq, get("latin1").string)
+    }
+  }
+
+  /**
+   * What a GET with caller-set connection-level headers (`Host`, `Connection` - which some
+   * HTTP clients reserve for themselves) did: `Right(the Host header the server received)` or
+   * `Left(the failure)`.
+   */
+  def restrictedHeaders(engine: io.cequence.wsclient.service.WSClientEngine)
+    : Either[String, String] =
+    withServer("/" -> { (exchange: HttpExchange) =>
+      val host = Option(exchange.getRequestHeaders.getFirst("Host")).getOrElse("")
+      respond(exchange, 200, Json.obj("host" -> host).toString)
+    }) { port =>
+      Try(
+        Await.result(
+          engine.execGETRich(
+            SiteBinding(s"http://localhost:$port"),
+            "resource",
+            extraHeaders = Seq("Host" -> s"localhost:$port", "Connection" -> "keep-alive")
+          ),
+          30.seconds
+        )
+      ) match {
+        case Success(rich) if rich.status.code == 200 =>
+          Right((engine.getResponseOrError(rich).json \ "host").as[String])
+        case Success(rich) => Left(s"HTTP ${rich.status.code}")
+        case Failure(e)    => Left(s"${e.getClass.getSimpleName}: ${e.getMessage}")
+      }
+    }
+
+  /**
+   * A large non-JSON 200 body (since 1.2.0): `json` fails with a `CequenceWSException` whose
+   * message carries a bounded excerpt - a remote value never enters a message whole - and
+   * whose cause is set. Right(message length) or Left(what went wrong).
+   */
+  def nonJsonBodyError(engine: io.cequence.wsclient.service.WSClientEngine)
+    : Either[String, Int] =
+    withServer("/" -> { (exchange: HttpExchange) =>
+      respond(exchange, 200, "<html>" + ("x" * 10000) + "</html>", "text/html")
+    }) { port =>
+      Try(
+        Await.result(
+          engine.execGETRich(SiteBinding(s"http://localhost:$port"), "page"),
+          30.seconds
+        )
+      ) match {
+        case Success(rich) =>
+          Try(engine.getResponseOrError(rich).json) match {
+            case Failure(e: io.cequence.wsclient.domain.CequenceWSException)
+                if e.getCause != null =>
+              Right(e.getMessage.length)
+            case other => Left(s"unexpected: $other")
+          }
+        case Failure(e) => Left(s"${e.getClass.getSimpleName}: ${e.getMessage}")
+      }
+    }
+
+  /**
+   * The `AsyncStream` contract of a streaming engine (since 1.2.0) - see
+   * [[AsyncStreamContract]]: cold and re-runnable streams, SSE framing, status failures,
+   * cancellation, binary-safe downloads, and the wire format (`wireUrl`, `renderJsonBody`).
+   */
+  def asyncStreamContract(
+    engine: io.cequence.wsclient.service.WSClientEngine
+      with io.cequence.wsclient.service.WSClientOutputStreamCore
+  ): AsyncStreamContract =
+    AsyncStreamContract.run(engine)
+
+  /**
    * GETs `items?`[[QueryEncoding.EndpointQuery]] with [[QueryEncoding.Params]] and an extra
    * param from the site's request context, and returns the query as the server received it.
    */
@@ -1025,6 +1370,541 @@ object TestServers {
         }
       )
     }
+  }
+
+  /**
+   * Sends one header name three times - twice from the site's request context, once as an
+   * extra header spelled in another case - and returns the values the server received for it,
+   * in order (since 1.2.1). Every field line is split at commas: by RFC 9110, `a, b` on one
+   * line is the same as two lines, so an engine may send either. Anthropic sends each beta
+   * flag as its own `anthropic-beta` line; up to 1.2.0 zio-http and sttp kept only the last
+   * one.
+   */
+  def repeatedHeaders(engine: WSClientEngine): Seq[String] =
+    withServer("/" -> { (exchange: HttpExchange) =>
+      val lines = Option(exchange.getRequestHeaders.get("anthropic-beta"))
+      val values = lines.toSeq
+        .flatMap(list => (0 until list.size).map(list.get))
+        .flatMap(_.split(','))
+        .map(_.trim)
+      respond(exchange, 200, Json.toJson(values).toString)
+    }) { port =>
+      val site = SiteBinding(
+        s"http://localhost:$port",
+        WsRequestContext(authHeaders =
+          Seq("anthropic-beta" -> "first-2025-01-01", "anthropic-beta" -> "second")
+        )
+      )
+      val rich = Await.result(
+        engine.execGETRich(site, "resource", extraHeaders = Seq("Anthropic-Beta" -> "third")),
+        30.seconds
+      )
+      engine.getResponseOrError(rich).json.as[Seq[String]]
+    }
+
+  /**
+   * The `Content-Type` and `Accept-Encoding` lines the server received for a url-encoded POST
+   * whose site sets `Content-Type: text/plain` and whose call sets `Content-Type:
+   * application/x-www-form-urlencoded` and `Accept-Encoding: identity` (since 1.2.1).
+   * Expected: exactly the per-call values - Content-Type is single-valued, so the last one
+   * wins (joined it is malformed), and a caller's header replaces a default the HTTP library
+   * sets itself (sttp pre-sets `Accept-Encoding: gzip, deflate`). Every line is split at
+   * commas.
+   */
+  def headerOverrides(engine: WSClientEngine): (Seq[String], Seq[String]) =
+    withServer("/" -> { (exchange: HttpExchange) =>
+      def values(name: String) =
+        Option(exchange.getRequestHeaders.get(name)).toSeq
+          .flatMap(list => (0 until list.size).map(list.get))
+          .flatMap(_.split(','))
+          .map(_.trim)
+      exchange.getRequestBody.readAllBytes()
+      respond(
+        exchange,
+        200,
+        Json
+          .obj(
+            "contentTypes" -> values("Content-Type"),
+            "acceptEncodings" -> values("Accept-Encoding")
+          )
+          .toString
+      )
+    }) { port =>
+      val site = SiteBinding(
+        s"http://localhost:$port",
+        WsRequestContext(authHeaders = Seq("Content-Type" -> "text/plain"))
+      )
+      val rich = Await.result(
+        engine.execPOSTURLEncodedRich(
+          site,
+          "form",
+          bodyParams = Seq("a" -> Some("1")),
+          extraHeaders = Seq(
+            "Content-Type" -> "application/x-www-form-urlencoded",
+            "Accept-Encoding" -> "identity"
+          )
+        ),
+        30.seconds
+      )
+      val json = engine.getResponseOrError(rich).json
+      ((json \ "contentTypes").as[Seq[String]], (json \ "acceptEncodings").as[Seq[String]])
+    }
+
+  /** A port nothing listens on (it was free a moment ago). */
+  def closedPort(): Int = {
+    val socket = new ServerSocket(0)
+    try socket.getLocalPort
+    finally socket.close()
+  }
+
+  /**
+   * What is wrong with the failures of a request to a port nothing listens on and of one to an
+   * unresolvable host (since 1.2.1) - empty when both messages say what happened and the
+   * second is a `CequenceWSUnknownHostException`. java.net.http throws both without a message,
+   * which up to 1.2.0 the jdk engine rendered as "null". The refused connection's TYPE is not
+   * uniform: the Play, pekko-http and zio-http engines fail with their client's own exception
+   * (a `ConnectException` or a wrapper of it), jdk and sttp with a `CequenceWSException`.
+   */
+  def connectionFailures(engine: WSClientEngine): Seq[String] = {
+    val closedPort = TestServers.closedPort()
+
+    def problem(
+      url: String,
+      expected: Class[_ <: Throwable]
+    ): Option[String] =
+      Try(Await.result(engine.execGETRich(SiteBinding(url), "resource"), 30.seconds)) match {
+        case Failure(e)
+            if expected
+              .isInstance(e) && e.getMessage != null && !e.getMessage.contains("null") =>
+          None
+        case Failure(e)    => Some(s"$url: ${e.getClass.getName}: ${e.getMessage}")
+        case Success(rich) => Some(s"$url: HTTP ${rich.status.code}")
+      }
+
+    Seq(
+      problem(s"http://localhost:$closedPort", classOf[Exception]),
+      problem(
+        "http://unresolvable.invalid",
+        classOf[io.cequence.wsclient.domain.CequenceWSUnknownHostException]
+      )
+    ).flatten
+  }
+
+  /**
+   * The head of the `CONNECT` request an engine sends to an HTTP proxy for an https site whose
+   * requests carry credentials (`Authorization: Bearer connect-secret-token`, `X-Api-Key:
+   * connect-secret-key`) - they are for the site, inside the tunnel: the proxy (and whoever
+   * reads the plaintext hop to it) must never see them. The proxy refuses the tunnel (502).
+   */
+  def connectRequestHead(newEngine: TransportSettings => WSClientEngine): String = {
+    val server = new ServerSocket(0)
+    val head = new AtomicReference[String]("")
+    val thread = new Thread(new Runnable {
+      override def run(): Unit =
+        try
+          while (true) {
+            val socket = server.accept()
+            try {
+              val in = new java.io.BufferedReader(
+                new java.io.InputStreamReader(socket.getInputStream, "ISO-8859-1")
+              )
+              val lines = Iterator
+                .continually(in.readLine())
+                .takeWhile(line => line != null && line.nonEmpty)
+                .toList
+              if (lines.headOption.exists(_.startsWith("CONNECT ")))
+                head.compareAndSet("", lines.mkString("\n"))
+              socket.getOutputStream.write(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                  .getBytes("UTF-8")
+              )
+              socket.getOutputStream.flush()
+            } finally socket.close()
+          }
+        catch {
+          case _: java.io.IOException => // server closed by the scenario
+        }
+    })
+    thread.setDaemon(true)
+    thread.start()
+
+    val engine = newEngine(
+      TransportSettings(proxyURL = Some(s"127.0.0.1:${server.getLocalPort}"))
+    )
+    try {
+      val site = SiteBinding(
+        "https://localhost:1/v1",
+        WsRequestContext(authHeaders =
+          Seq(
+            "Authorization" -> "Bearer connect-secret-token",
+            "X-Api-Key" -> "connect-secret-key"
+          )
+        )
+      )
+      Try(Await.result(engine.execGETRich(site, "models"), 30.seconds))
+      head.get
+    } finally {
+      engine.close()
+      server.close()
+    }
+  }
+
+  /**
+   * What reaches the wire when a caller-supplied value carries a line break - an endpoint, an
+   * endpoint parameter (often an id from user input), a query parameter, a header value or a
+   * header name, each followed by `X-Injected: ...`: the problems, empty when no request put
+   * the injected text on a line of its own (a request may fail instead, or go out with the
+   * line break encoded). A line break that reached the wire raw would let a value add headers
+   * or a second request (request smuggling).
+   */
+  def lineBreakInjection(engine: WSClientEngine): Seq[String] = {
+    val server = new ServerSocket(0)
+    val received = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+    val thread = new Thread(new Runnable {
+      override def run(): Unit =
+        try
+          while (true) {
+            val socket = server.accept()
+            try {
+              // everything the client sends: the wait for its first bytes is long (a cold
+              // engine's first request), then a quiet moment ends the capture - an injected
+              // second request is caught too
+              socket.setSoTimeout(30000)
+              val in = socket.getInputStream
+              val bytes = new java.io.ByteArrayOutputStream()
+              val buffer = new Array[Byte](8192)
+              try {
+                var read = in.read(buffer)
+                while (read >= 0) {
+                  bytes.write(buffer, 0, read)
+                  socket.setSoTimeout(300)
+                  read = in.read(buffer)
+                }
+              } catch { case _: java.net.SocketTimeoutException => () }
+              received.add(new String(bytes.toByteArray, "ISO-8859-1"))
+              socket.getOutputStream.write(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                  .getBytes("UTF-8")
+              )
+              socket.getOutputStream.flush()
+            } finally socket.close()
+          }
+        catch {
+          case _: java.io.IOException => // server closed by the scenario
+        }
+    })
+    thread.setDaemon(true)
+    thread.start()
+
+    try {
+      val site = SiteBinding(s"http://localhost:${server.getLocalPort}")
+      def injected(tag: String) = s"x\r\nX-Injected: $tag\r\nX-Other: y"
+      val vectors: Seq[(String, () => Future[RichResponse])] = Seq(
+        "endpoint" -> (() => engine.execGETRich(site, injected("endpoint"))),
+        "endpoint-param" -> (() =>
+          engine.execGETRich(site, "items", endPointParam = Some(injected("endpoint-param")))
+        ),
+        "second-request" -> (() =>
+          engine.execGETRich(
+            site,
+            "items HTTP/1.1\r\nHost: h\r\n\r\nGET /smuggled HTTP/1.1\r\nX-Injected: second-request"
+          )
+        ),
+        "query-value" -> (() =>
+          engine.execGETRich(site, "items", params = Seq("q" -> Some(injected("query-value"))))
+        ),
+        "query-key" -> (() =>
+          engine.execGETRich(site, "items", params = Seq(injected("query-key") -> Some("v")))
+        ),
+        "header-value" -> (() =>
+          engine
+            .execGETRich(site, "items", extraHeaders = Seq("X-A" -> injected("header-value")))
+        ),
+        "header-name" -> (() =>
+          engine.execGETRich(
+            site,
+            "items",
+            extraHeaders = Seq("X-A: a\r\nX-Injected" -> "header-name")
+          )
+        ),
+        "body-less POST endpoint" -> (() =>
+          engine.execPOSTRich(site, injected("post-endpoint"))
+        )
+      )
+
+      // what the requests of `send` put on the wire, and whether a line starts with the
+      // injected header's name - a header of its own (or a smuggled request's)
+      def wireOf(send: () => Future[RichResponse]): (Try[RichResponse], String, Boolean) = {
+        received.clear()
+        // a throw out of the call counts as a refusal too
+        val outcome = Try(Await.result(send(), 30.seconds))
+        Thread.sleep(50)
+        val wire = received.toArray(Array.empty[String]).mkString("\n---\n")
+        (outcome, wire, "(?im)^x-injected\\s*:".r.findFirstIn(wire).isDefined)
+      }
+
+      // the control: a header sent on purpose must be detected, or the check sees nothing
+      val (_, controlWire, controlSeen) = wireOf(() =>
+        engine.execGETRich(site, "items", extraHeaders = Seq("X-Injected" -> "control"))
+      )
+      val control =
+        if (controlSeen) Nil
+        else
+          Seq(
+            s"control: a real X-Injected header was not detected in: ${controlWire.take(200)}"
+          )
+
+      control ++ vectors.flatMap { case (name, send) =>
+        val (outcome, wire, onOwnLine) = wireOf(send)
+        // a request that went through must have been seen: an empty capture proves nothing
+        val unseen = outcome.isSuccess && wire.trim.isEmpty
+        if (onOwnLine)
+          Some(
+            s"$name: the injected header reached the wire on its own line " +
+              s"(${outcome.fold(e => s"failed: ${e.getClass.getSimpleName}", r => s"HTTP ${r.status.code}")}): " +
+              wire.take(300).replace("\r", "\\r").replace("\n", "\\n")
+          )
+        else if (unseen)
+          Some(s"$name: the request succeeded, but the server captured nothing of it")
+        else None
+      }
+    } finally server.close()
+  }
+
+  /**
+   * The engine's calls (`execXRichCall`, since 1.3.0) against its Rich methods, method by
+   * method: the same request reaches the server (method, query, content type, body - multipart
+   * boundaries aside) and the same response, status handling or kind of failure comes back.
+   * Building the calls sends nothing; each run sends one request. The differences - empty when
+   * the twins agree.
+   */
+  def callTwins(engine: WSClientEngine): Seq[String] = {
+    implicit val ec: ExecutionContext = ExecutionContext.global
+    val requests = new AtomicInteger()
+    val file = File.createTempFile("ws-client-call-", ".txt")
+    file.deleteOnExit()
+    Files.write(file.toPath, "file content".getBytes("UTF-8"))
+    // the failing requests of a twin go to two different hosts / ports: a pool (pekko-http's)
+    // backs off a host after a failed connect, which would delay the second request
+    val (closedPort1, closedPort2) = (closedPort(), closedPort())
+
+    withServer(
+      "/echo" -> { (exchange: HttpExchange) =>
+        requests.incrementAndGet()
+        echo(exchange)
+      },
+      "/missing" -> { (exchange: HttpExchange) =>
+        requests.incrementAndGet()
+        respond(exchange, 404, """{"error":"not here"}""")
+      }
+    ) { port =>
+      val site = SiteBinding(s"http://localhost:$port")
+      val params = Seq("q" -> Some("a b&c"))
+      val jsonParams = Seq("name" -> Some(Json.toJson("value")))
+      val formParams = Seq("field" -> Some("x y"))
+      val files = Seq(("file", file, Some("upload.txt")))
+      val body = Json.obj("k" -> "v")
+      val (refused1, refused2) =
+        (
+          SiteBinding(s"http://localhost:$closedPort1"),
+          SiteBinding(s"http://localhost:$closedPort2")
+        )
+      val (unknownHost1, unknownHost2) =
+        (
+          SiteBinding("http://unresolvable-1.invalid"),
+          SiteBinding("http://unresolvable-2.invalid")
+        )
+
+      type Twin = (String, () => Future[RichResponse], AsyncCall[RichResponse])
+      // the calls are built first, all of them: nothing may be sent before they run
+      val twins: Seq[Twin] = Seq(
+        (
+          "GET",
+          () => engine.execGETRich(site, "echo", params = params),
+          engine.execGETRichCall(site, "echo", params = params)
+        ),
+        (
+          "POST",
+          () => engine.execPOSTRich(site, "echo", params = params, bodyParams = jsonParams),
+          engine.execPOSTRichCall(site, "echo", params = params, bodyParams = jsonParams)
+        ),
+        (
+          "POST body",
+          () => engine.execPOSTBodyRich(site, "echo", body = body),
+          engine.execPOSTBodyRichCall(site, "echo", body = body)
+        ),
+        (
+          "POST multipart",
+          () =>
+            engine.execPOSTMultipartRich(
+              site,
+              "echo",
+              fileParams = files,
+              bodyParams = formParams
+            ),
+          engine.execPOSTMultipartRichCall(
+            site,
+            "echo",
+            fileParams = files,
+            bodyParams = formParams
+          )
+        ),
+        (
+          "POST URL-encoded",
+          () => engine.execPOSTURLEncodedRich(site, "echo", bodyParams = formParams),
+          engine.execPOSTURLEncodedRichCall(site, "echo", bodyParams = formParams)
+        ),
+        (
+          "POST file",
+          () => engine.execPOSTFileRich(site, "echo", file = file),
+          engine.execPOSTFileRichCall(site, "echo", file = file)
+        ),
+        (
+          "DELETE",
+          () => engine.execDELETERich(site, "echo", params = params),
+          engine.execDELETERichCall(site, "echo", params = params)
+        ),
+        (
+          "PATCH",
+          () => engine.execPATCHRich(site, "echo", bodyParams = jsonParams),
+          engine.execPATCHRichCall(site, "echo", bodyParams = jsonParams)
+        ),
+        (
+          "PUT",
+          () => engine.execPUTRich(site, "echo", bodyParams = jsonParams),
+          engine.execPUTRichCall(site, "echo", bodyParams = jsonParams)
+        ),
+        (
+          "PUT body",
+          () => engine.execPUTBodyRich(site, "echo", body = body),
+          engine.execPUTBodyRichCall(site, "echo", body = body)
+        ),
+        (
+          "PUT multipart",
+          () =>
+            engine
+              .execPUTMultipartRich(site, "echo", fileParams = files, bodyParams = formParams),
+          engine.execPUTMultipartRichCall(
+            site,
+            "echo",
+            fileParams = files,
+            bodyParams = formParams
+          )
+        ),
+        (
+          "PUT file",
+          () => engine.execPUTFileRich(site, "echo", file = file),
+          engine.execPUTFileRichCall(site, "echo", file = file)
+        ),
+        (
+          "GET 404",
+          () => engine.execGETRich(site, "missing"),
+          engine.execGETRichCall(site, "missing")
+        ),
+        (
+          "GET 404 acceptable",
+          () => engine.execGETRich(site, "missing", acceptableStatusCodes = Seq(404)),
+          engine.execGETRichCall(site, "missing", acceptableStatusCodes = Seq(404))
+        ),
+        (
+          "refused",
+          () => engine.execGETRich(refused1, "x"),
+          engine.execGETRichCall(refused2, "x")
+        ),
+        (
+          "unknown host",
+          () => engine.execGETRich(unknownHost1, "x"),
+          engine.execGETRichCall(unknownHost2, "x")
+        )
+      )
+      val sentWhileBuilding = requests.get()
+
+      val boundary = "boundary=([A-Za-z0-9'()+_,./:=?-]+)".r
+      def outcome(future: => Future[RichResponse]): String =
+        Try(Await.result(future, 30.seconds)) match {
+          case Success(rich) =>
+            val text =
+              s"${rich.status.code} ${rich.status.message} ${rich.response.map(_.string)}"
+            boundary.findAllMatchIn(text).map(_.group(1)).foldLeft(text)(_.replace(_, "B"))
+          // a failure's class only: its message quotes the resolver's / the OS's own words,
+          // which differ from one lookup to the next ("<host>: Name or service not known" /
+          // "<host>")
+          case Failure(e) => e.getClass.getName
+        }
+
+      val built =
+        if (sentWhileBuilding == 0) Nil
+        else Seq(s"building the calls sent $sentWhileBuilding requests")
+
+      built ++ twins.flatMap { case (name, rich, call) =>
+        val before = requests.get()
+        val expected = outcome(rich())
+        val afterRich = requests.get()
+        val actual = outcome(call.toFuture)
+        val sentByCall = requests.get() - afterRich
+        val sentByRich = afterRich - before
+        val response =
+          if (expected == actual) Nil
+          else Seq(s"$name: the call gave [$actual], the Rich method [$expected]")
+        val sent =
+          if (sentByCall == sentByRich) Nil
+          else Seq(s"$name: the call sent $sentByCall requests, the Rich method $sentByRich")
+        response ++ sent
+      }
+    }
+  }
+
+  /**
+   * What goes wrong when a thread whose context class loader cannot see ws-client - and one
+   * without a context class loader - creates the engine `engineId` by discovery and sends a
+   * GET with it (since 1.2.2): empty when both work. sbt's in-process `run` leaves its own
+   * loader on the pool threads of `ExecutionContext.global`: up to 1.2.1 discovery found no
+   * engine there, and the Akka / Pekko engines could not create their actor system either.
+   */
+  def foreignContextClassLoader(engineId: String): Seq[String] =
+    withServer("/" -> { (exchange: HttpExchange) => respond(exchange, 200, "\"pong\"") }) {
+      port =>
+        // a null parent: the loader sees the JDK's classes only
+        val foreign = new URLClassLoader(Array.empty[URL], null)
+        Seq("a foreign" -> foreign, "no" -> null).flatMap { case (label, contextClassLoader) =>
+          val body = onThread(contextClassLoader) {
+            val engine = WSClientEngineRegistry(TransportSettings(), Some(engineId))
+            try {
+              val site = SiteBinding(s"http://localhost:$port")
+              val rich = Await.result(engine.execGETRich(site, "ping"), 30.seconds)
+              engine.getResponseOrError(rich).string
+            } finally engine.close()
+          }
+          body match {
+            case Success("\"pong\"") => None
+            case Success(other)      => Some(s"$label context class loader: body $other")
+            case Failure(e) =>
+              Some(s"$label context class loader: ${e.getClass.getName}: ${e.getMessage}")
+          }
+        }
+    }
+
+  // runs `body` on a new thread with the given context class loader; a Throwable that escapes
+  // `Try` (a LinkageError) is reported through the thread's uncaught-exception handler
+  private def onThread[T](contextClassLoader: ClassLoader)(body: => T): Try[T] = {
+    val result = new AtomicReference[Try[T]](
+      Failure(new TimeoutException("the thread did not finish within 60 s"))
+    )
+    val thread = new Thread(
+      new Runnable { override def run(): Unit = result.set(Try(body)) },
+      "ws-client-context-class-loader-test"
+    )
+    thread.setContextClassLoader(contextClassLoader)
+    thread.setUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler {
+      override def uncaughtException(
+        t: Thread,
+        e: Throwable
+      ): Unit = result.set(Failure(e))
+    })
+    thread.setDaemon(true)
+    thread.start()
+    thread.join(60000)
+    result.get
   }
 
   // `form-data; key=token; key="quoted \" string"` -> the (key, value) pairs

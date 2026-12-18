@@ -2,15 +2,22 @@ import sbt.Keys.scalaVersion
 
 // Supported versions
 val scala212 = "2.12.18"
-val scala213 = "2.13.11"
+// 2.13.18: play-ws 2.2.18 (the Akka flavor on 2.13) depends on scala-library 2.13.18, and sbt
+// >= 1.10 fails a build whose scalaVersion is below a dependency's scala-library (SIP-51)
+val scala213 = "2.13.18"
 val scala32 = "3.2.2"
+// Scala 3.3 LTS: only for the modules whose own dependencies are built with 3.3 (Pekko, play-ws
+// 3.x, fs2, ZIO). Every other module's `_3` artifact stays compiled with 3.2.2 (TASTy 28.2), so
+// it serves Scala 3.2 and 3.3+ users alike - see `tastyCheck`. 3.3.8 >= the 3.3.x each of
+// those dependencies is built with (play-ws 3.0.14: 3.3.8)
+val scala33 = "3.3.8"
 
 ThisBuild / description := "Generic WebServices client library for Scala with pluggable, auto-discovered HTTP engines: Play WS (Akka / Pekko), pekko-http, JDK HttpClient, sttp and zio-http"
 
 ThisBuild / organization := "io.cequence"
 ThisBuild / scalaVersion := scala213
-ThisBuild / version := "1.1.5"
-ThisBuild / isSnapshot := false
+ThisBuild / version := "1.4.0-SNAPSHOT"
+ThisBuild / isSnapshot := version.value.endsWith("-SNAPSHOT")
 ThisBuild / crossScalaVersions := List(scala212, scala213, scala32)
 
 // POM settings for Sonatype
@@ -29,16 +36,10 @@ ThisBuild / scmInfo := Some(
 
 ThisBuild / developers := List(
   Developer(
-    "bburdiliak",
-    "Boris Burdiliak",
-    "boris.burdiliak@cequence.io",
-    url("https://cequence.io")
-  ),
-  Developer(
-    "bnd",
-    "Peter Banda",
-    "peter.banda@protonmail.com",
-    url("https://peterbanda.net")
+    "ws-client",
+    "ws-client maintainers",
+    "",
+    url("https://github.com/cequence-io/ws-client")
   )
 )
 
@@ -53,9 +54,28 @@ inThisBuild(
     scalacOptions += "-Ywarn-unused",
     //    scalaVersion := "2.12.15",
     semanticdbEnabled := true,
-    semanticdbVersion := scalafixSemanticdb.revision
+    // not scalafixSemanticdb.revision (4.9.3 with sbt-scalafix 0.12.1): semanticdb-scalac is
+    // published per Scala patch version, and Scala 2.13.18 starts at 4.13.9
+    semanticdbVersion := "4.13.9",
+    // the Java sources (core's StackWalkerUtil, Java 9+ API) target Java 11 whatever JDK runs
+    // the build: 1.2.0 was built on JDK 17 without this and shipped a class Java 11 cannot load
+    // (`classVersionCheck` guards it). Scala classes target Java 8 (scalac's default)
+    javacOptions ++= Seq("--release", "11")
   )
 )
+
+// A 3.2-line module (its `_3` artifact compiled with 3.2.2) that also builds with 3.3: an sbt
+// project dependency needs one Scala line on both sides, so the 3.3-line modules (Pekko, fs2,
+// ZIO) depend on a 3.3 build of it. That build stays in the build - never published, or
+// `ws-client-core_3` would be published twice (`tastyCheck` guards it)
+lazy val publishedExceptOnScala33 = {
+  val onScala33 = Def.setting(scalaVersion.value == scala33)
+  Seq(
+    publish / skip := onScala33.value,
+    publishLocal / skip := onScala33.value,
+    publishM2 / skip := onScala33.value // sbt-pgp's publishSigned honors `publish / skip`
+  )
+}
 
 // JSON
 // a Def.setting (not an inThisBuild settingKey) so it follows each project's own scalaVersion
@@ -80,7 +100,9 @@ lazy val akkaStreamLibs = Def.setting {
       )
     case Some((2, 13)) =>
       Seq(
-        "com.typesafe.akka" %% "akka-stream" % "2.6.20" exclude ("com.typesafe.play", "play-json")
+        // 2.6.21: the version play-ws 2.2.18 brings, so core-akka is compiled and tested against
+        // the Akka its Play modules run on
+        "com.typesafe.akka" %% "akka-stream" % "2.6.21" exclude ("com.typesafe.play", "play-json")
       )
     case Some((3, 2)) =>
       // because of the conflicting cross-version suffixes 2.13 vs 3
@@ -142,31 +164,54 @@ val akkaHttpVersion = "10.5.3" // 10.5.1 has CVE-2023-44487 (HTTP/2 server - unu
 val pekkoVersion = "1.6.0"
 val pekkoHttpVersion = "1.3.0"
 
-// play-ws 3.x (org.playframework, Pekko-based) is published for Scala 2.13 and 3.3+ only
-lazy val pekkoScalaVersions = List(scala213)
+// play-ws 3.x (org.playframework, Pekko-based) is published for Scala 2.13 and 3.3+ only: the
+// Pekko modules build their Scala 3 artifact with 3.3 (since 1.2.0)
+lazy val pekkoScalaVersions = List(scala213, scala33)
 
 // Play WS
 
-def typesafePlayWS(version: String) = Seq(
-  "com.typesafe.play" %% "play-ahc-ws-standalone" % version exclude ("com.typesafe.play", "play-json"),
-  "com.typesafe.play" %% "play-ws-standalone-json" % version exclude ("com.typesafe.play", "play-json")
-//  "com.typesafe.play" % "shaded-asynchttpclient" % version,
-//  "io.netty" % "netty-tcnative-boringssl-static" % "2.0.69.Final"
-)
+// play-json comes from ws-client-core (playJsonVersion): Play WS's own play-json dependency is
+// excluded, so core's version is the one on the classpath (play-ws 2.2.18 would otherwise pull
+// play-json 2.10.x onto Scala 2.13). The rule must name the artifact with its Scala suffix - a
+// bare "play-json" matches nothing
+def typesafePlayWS(
+  version: String,
+  scalaBinary: String
+) = Seq(
+  "com.typesafe.play" %% "play-ahc-ws-standalone" % version,
+  "com.typesafe.play" %% "play-ws-standalone-json" % version
+).map(_.excludeAll(ExclusionRule("com.typesafe.play", s"play-json_$scalaBinary")))
+
+// Play WS ships AsyncHttpClient and Netty SHADED, in a plain Java jar of its own
+// (`shaded-asynchttpclient`). The last Play WS for Scala 2.12 (2.1.11) and the last one for
+// Scala 3.2 (2.2.0-M2) bring old ones - AHC 2.10.5 / Netty 4.1.45 and AHC 2.12.3 / Netty 4.1.60,
+// with dozens of advisories - so there the jar of Play WS 2.2.18 (AHC 2.16.1 / Netty 4.1.138)
+// REPLACES theirs: Play WS's own is excluded and the newer one declared directly, so a
+// consumer gets exactly one, whatever its build tool's conflict resolution. Its class files
+// need Java 11. Scala 2.13 gets it through Play WS 2.2.18 itself. (After changing this, clean
+// the Play modules: sbt's cached resolution of a dependent module kept the old jar next to
+// the new one.)
+val shadedAsyncHttpClientVersion = "2.2.18"
 
 lazy val playWsDependencies = Def.setting {
+  val scalaBinary = scalaBinaryVersion.value
+
+  def withNewerShadedClient(playWs: Seq[ModuleID]) =
+    playWs.map(_.exclude("com.typesafe.play", "shaded-asynchttpclient")) :+
+      ("com.typesafe.play" % "shaded-asynchttpclient" % shadedAsyncHttpClientVersion)
+
   CrossVersion.partialVersion(scalaVersion.value) match {
     case Some((2, 12)) =>
-      // play json - 2.8.2
-      typesafePlayWS("2.1.11")
+      // the last Play WS 2.x for Scala 2.12
+      withNewerShadedClient(typesafePlayWS("2.1.11", scalaBinary))
 
     case Some((2, 13)) =>
-      // play json - 2.10.0
-      typesafePlayWS("2.1.11")
+      // shaded AHC 2.16.1 / Netty 4.1.138, Akka 2.6.21; class files need Java 11
+      typesafePlayWS(shadedAsyncHttpClientVersion, scalaBinary)
 
     case Some((3, 2)) =>
-      // Version "2.2.0-M3" was produced by an unstable release: Scala 3.3.0-RC3 - // play json - 2.10.0-RC6
-      typesafePlayWS("2.2.0-M2")
+      // 2.2.0-M3 and later need Scala 3.3 (M3 was built with 3.3.0-RC3)
+      withNewerShadedClient(typesafePlayWS("2.2.0-M2", scalaBinary))
 
     case _ =>
       throw new Exception("Unsupported scala version")
@@ -186,19 +231,73 @@ lazy val playWsPekkoDependencies = Def.setting {
   )
 }
 
+// forked tests, run in target/: TestNG (the Reactive Streams TCK) writes its report files into
+// the working directory
+lazy val forkedTestsInTarget = Seq(
+  Test / fork := true,
+  Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory(target.value),
+  verifyKnobs
+)
+
+// each engine's *BrokenTlsSpec runs in a JVM of its own whose TLS cannot start (a key exchange
+// group no JDK has): https requests must fail at once with the cause named - no hang, no JVM
+// exit (see BrokenTlsContract in ws-client-testkit). The other specs keep their own group.
+// -Dwsclient.brokenTls.javaHome=<JDK home> runs that JVM on another Java (CI: 11 and 21; `sbt test`
+// runs it on 17, 25 and 27 - on 21+ creating a TLS engine fails already)
+lazy val brokenTlsJvm =
+  Test / testGrouping := {
+    val groups = (Test / testGrouping).value
+    val isBrokenTls = (test: TestDefinition) => test.name.endsWith("BrokenTlsSpec")
+    val broken = groups.flatMap(_.tests).filter(isBrokenTls)
+    val defaultOptions = (Test / forkOptions).value
+    val options = sys.props
+      .get("wsclient.brokenTls.javaHome")
+      .fold(defaultOptions)(home => defaultOptions.withJavaHome(Some(file(home))))
+    groups.map(group => group.withTests(group.tests.filterNot(isBrokenTls))) ++
+      (if (broken.isEmpty) Nil
+       else
+         Seq(
+           Tests.Group(
+             "broken-tls",
+             broken,
+             Tests.SubProcess(
+               options.withRunJVMOptions(
+                 options.runJVMOptions :+ "-Djdk.tls.namedGroups=ws-client-no-such-group"
+               )
+             )
+           )
+         ))
+  }
+
+// the knobs of the exhaustive specs (-Dwsclient.verify.*: scope, depth, invocation budget) reach
+// a forked test JVM
+lazy val verifyKnobs =
+  Test / javaOptions ++= sys.props.toSeq.collect {
+    case (key, value) if key.startsWith("wsclient.verify.") => s"-D$key=$value"
+  }
+
+// Reactive Streams TCK (TestNG-based) for the AsyncStream <-> Flow.Publisher bridges, run
+// through ScalaTest's TestNG integration (the scalatestplus line matching ScalaTest 3.2.16)
+lazy val reactiveStreamsTckLibs = Seq(
+  "org.reactivestreams" % "reactive-streams-tck-flow" % "1.0.4" % Test,
+  "org.scalatestplus" %% "testng-7-5" % "3.2.16.0" % Test
+)
+
 lazy val `ws-client-core` =
   (project in file("ws-client-core")).settings(
     name := "ws-client-core",
+    crossScalaVersions := List(scala212, scala213, scala32, scala33),
     libraryDependencies += "com.typesafe.play" %% "play-json" % playJsonVersion.value,
     libraryDependencies ++= jacksonLibs,
     libraryDependencies += "com.typesafe" % "config" % "1.4.3",
     libraryDependencies ++= loggingLibs.value,
     libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
+    libraryDependencies ++= reactiveStreamsTckLibs,
     testLoggingSettings,
     // WSClientEngineRegistrySpec mutates the JVM-global 'ws-client.engine' system property;
     // fork so it cannot race the other modules' registry-based suites in the shared sbt JVM
-    Test / fork := true,
-    publish / skip := false
+    forkedTestsInTarget,
+    publishedExceptOnScala33
   )
 
 lazy val `ws-client-core-akka` =
@@ -206,6 +305,12 @@ lazy val `ws-client-core-akka` =
     .settings(
       name := "ws-client-core-akka",
       libraryDependencies ++= akkaStreamLibs.value,
+      libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
+      libraryDependencies ++= reactiveStreamsTckLibs,
+      testLoggingSettings,
+      forkedTestsInTarget,
+      // the opt-in implicit conversions must compile warning-free under -feature
+      Test / scalacOptions ++= Seq("-feature", "-Wconf:cat=feature:e"),
       publish / skip := false
     )
     .dependsOn(`ws-client-core`)
@@ -215,7 +320,7 @@ lazy val `json-repair` =
     name := "json-repair",
     libraryDependencies += "com.typesafe.play" %% "play-json" % playJsonVersion.value,
     libraryDependencies ++= jacksonLibs,
-    libraryDependencies += "org.scalactic" %% "scalactic" % "3.2.16",
+    libraryDependencies += "org.scalactic" %% "scalactic" % "3.2.16" % Test,
     libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
     libraryDependencies ++= loggingLibs.value,
     testLoggingSettings,
@@ -234,6 +339,7 @@ lazy val `ws-client-play-akka` =
       Test / fork := true,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-akka`, `ws-client-testkit` % Test)
     .aggregate(`ws-client-core`, `ws-client-core-akka`, `json-repair`)
 
@@ -246,6 +352,7 @@ lazy val `ws-client-play-akka-stream` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-akka`, `ws-client-play-akka`, `ws-client-testkit` % Test)
     .aggregate(`ws-client-core`, `ws-client-core-akka`, `ws-client-play-akka`)
 
@@ -258,7 +365,14 @@ lazy val `ws-client-core-pekko` =
       name := "ws-client-core-pekko",
       crossScalaVersions := pekkoScalaVersions,
       libraryDependencies += "org.apache.pekko" %% "pekko-stream" % pekkoVersion,
+      libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
+      libraryDependencies ++= reactiveStreamsTckLibs,
+      testLoggingSettings,
+      forkedTestsInTarget,
+      Test / scalacOptions ++= Seq("-feature", "-Wconf:cat=feature:e"),
       PekkoGenerator.generatorSettings(`ws-client-core-akka`),
+      // core-akka's specs have no Akka-specific parts: the Pekko twin runs them generated
+      PekkoGenerator.testGeneratorSettings(`ws-client-core-akka`),
       publish / skip := false
     )
     .dependsOn(`ws-client-core`)
@@ -277,6 +391,7 @@ lazy val `ws-client-play-pekko` =
       PekkoGenerator.generatorSettings(`ws-client-play-akka`),
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-pekko`, `ws-client-testkit` % Test)
 
 lazy val `ws-client-play-pekko-stream` =
@@ -290,6 +405,7 @@ lazy val `ws-client-play-pekko-stream` =
       PekkoGenerator.generatorSettings(`ws-client-play-akka-stream`),
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-pekko`, `ws-client-play-pekko`, `ws-client-testkit` % Test)
 
 // Fixtures shared by the engine specs (embedded echo/SSE/proxy servers, a latched
@@ -299,6 +415,7 @@ lazy val `ws-client-testkit` =
   (project in file("ws-client-testkit"))
     .settings(
       name := "ws-client-testkit",
+      crossScalaVersions := List(scala212, scala213, scala32, scala33),
       publish / skip := true
     )
     .dependsOn(`ws-client-core`)
@@ -313,6 +430,7 @@ lazy val `ws-client-jdk` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
 
 val sttpVersion = "4.0.3"
@@ -327,6 +445,7 @@ lazy val `ws-client-sttp` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
 
 val zioHttpVersion = "3.11.6"
@@ -346,7 +465,8 @@ lazy val `ws-client-zio-http` =
   (project in file("ws-client-zio-http"))
     .settings(
       name := "ws-client-zio-http",
-      crossScalaVersions := List(scala212, scala213), // zio-http's Scala 3 artifacts need 3.3+
+      // Scala 3 with 3.3 (since 1.3.0): zio-http's Scala 3 artifacts need 3.3+
+      crossScalaVersions := List(scala212, scala213, scala33),
       libraryDependencies += "dev.zio" %% "zio-http" % zioHttpVersion,
       // ZStream -> org.reactivestreams Publisher (then FlowAdapters -> java.util.concurrent.Flow)
       libraryDependencies += "dev.zio" %% "zio-interop-reactivestreams" % "2.0.2",
@@ -358,7 +478,9 @@ lazy val `ws-client-zio-http` =
       testLoggingSettings,
       publish / skip := false
     )
-    .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
+    // ws-client-zio: the engine's AsyncStreams are native ZIO leaves (since 1.2.0)
+    .settings(brokenTlsJvm)
+    .dependsOn(`ws-client-core`, `ws-client-zio`, `ws-client-testkit` % Test)
 
 lazy val `ws-client-pekko-http` =
   (project in file("ws-client-pekko-http"))
@@ -370,7 +492,102 @@ lazy val `ws-client-pekko-http` =
       testLoggingSettings,
       publish / skip := false
     )
+    .settings(brokenTlsJvm)
     .dependsOn(`ws-client-core-pekko`, `ws-client-testkit` % Test)
+
+// Interop with fs2 and ZIO streams (AsyncStream compilers and conversions). Their Scala 3
+// artifacts are built with 3.3: fs2 / cats-effect and ZIO publish for Scala 3.3+ only
+val fs2Version = "3.12.2" // fs2.interop.flow; built with Scala 3.3.5
+val catsEffectVersion = "3.6.3" // IO / IORuntime for Fs2Runner.io (fs2 3.12.2 needs 3.6.x)
+val zioVersion = "2.1.26" // the version zio-http 3.11.6 (ws-client-zio-http) is built on
+
+lazy val `ws-client-fs2` =
+  (project in file("ws-client-fs2"))
+    .settings(
+      name := "ws-client-fs2",
+      crossScalaVersions := List(scala212, scala213, scala33),
+      libraryDependencies += "co.fs2" %% "fs2-core" % fs2Version,
+      libraryDependencies += "org.typelevel" %% "cats-effect" % catsEffectVersion,
+      libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
+      testLoggingSettings,
+      publish / skip := false
+    )
+    .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
+
+lazy val `ws-client-zio` =
+  (project in file("ws-client-zio"))
+    .settings(
+      name := "ws-client-zio",
+      crossScalaVersions := List(scala212, scala213, scala33),
+      libraryDependencies += "dev.zio" %% "zio-streams" % zioVersion,
+      libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
+      testLoggingSettings,
+      publish / skip := false
+    )
+    .dependsOn(`ws-client-core`, `ws-client-testkit` % Test)
+
+// Verification of the stream layer beyond the per-module specs - never published. Scala 2.13
+// only: the one version on which the neutral interpreter and the Akka, fs2 and ZIO compilers
+// meet.
+//  - small-scope (bounded-exhaustive) differential specs: ordinary tests
+//  - Lincheck model checks of the lock-free bridges: the `modelCheck` command (a forked main,
+//    about 7 minutes - not part of `test`)
+//  - the conformance check of the Lean models (formal/lean): the `leanConformance` command (a
+//    forked main running the Lean executable - not part of `test`)
+val lincheckVersion = "3.7"
+
+lazy val `ws-client-verification` =
+  (project in file("ws-client-verification"))
+    .settings(
+      name := "ws-client-verification",
+      crossScalaVersions := List(scala213),
+      libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.16" % Test,
+      libraryDependencies += "org.jetbrains.lincheck" % "lincheck" % lincheckVersion % Test,
+      // reads the call model's source for the Lean extraction (leanExtract) - a parser only
+      libraryDependencies += "org.scalameta" %% "scalameta" % "4.13.10" % Test,
+      testLoggingSettings,
+      Test / fork := true,
+      Test / javaOptions += "-Xmx2g",
+      verifyKnobs,
+      // Lincheck attaches its agent to the running JVM
+      Test / run / fork := true,
+      Test / run / javaOptions ++= Seq(
+        "-Djdk.attach.allowAttachSelf=true",
+        "-XX:+EnableDynamicAgentLoading"
+      ),
+      Test / run / outputStrategy := Some(StdoutOutput),
+      publish / skip := true
+    )
+    .dependsOn(
+      `ws-client-core-akka`,
+      `ws-client-fs2`,
+      `ws-client-zio`,
+      // the call bridge counts across a Future-based and an effect-system engine
+      `ws-client-jdk` % Test,
+      `ws-client-zio-http` % Test,
+      `ws-client-testkit` % Test
+    )
+
+addCommandAlias(
+  "modelCheck",
+  "ws-client-verification/Test/runMain io.cequence.wsclient.verification.ModelChecks"
+)
+
+// the conformance check between the Scala code and its Lean models (formal/lean - `lake build`
+// there first): every case through both, outputs identical
+addCommandAlias(
+  "leanConformance",
+  "ws-client-verification/Test/runMain io.cequence.wsclient.verification.LeanConformance"
+)
+
+// the Lean model of the call plans, EXTRACTED from the model the tests run (CallModel.scala):
+// `leanExtract` rewrites formal/lean/WsClientProofs/Calls/Model.lean, `leanExtract --check`
+// fails when it is out of date, `leanExtract --cases 5000` evaluates the generated Lean on
+// plans and compares it with the Scala model (translation validation)
+addCommandAlias(
+  "leanExtract",
+  "ws-client-verification/Test/runMain io.cequence.wsclient.verification.calls.LeanExtract"
+)
 
 lazy val root = (project in file("."))
   .settings(
@@ -390,6 +607,9 @@ lazy val root = (project in file("."))
     `ws-client-sttp`,
     `ws-client-pekko-http`,
     `ws-client-zio-http`,
+    `ws-client-fs2`,
+    `ws-client-zio`,
     `ws-client-testkit`,
+    `ws-client-verification`,
     `json-repair`
   )

@@ -1,0 +1,69 @@
+{
+  "comment": "Advisories that match a dependency's version but are accepted - see docs/dependencies.md. status: unreachable (the vulnerable code is never used), mitigated (closed in ws-client's own code), residual (NOT closed - documented, with the way out). An entry covers exactly its artifact, versions and ids.",
+  "accepted": [
+    {
+      "package": "org.asynchttpclient:async-http-client",
+      "versions": [
+        "2.16.1"
+      ],
+      "status": "unreachable",
+      "ids": [
+        "GHSA-2jwh-9rmr-j4xf",
+        "GHSA-p2jm-6hj6-9rjg"
+      ],
+      "cves": [
+        "CVE-2026-107226",
+        "CVE-2026-107228"
+      ],
+      "reason": "The engine runs AsyncHttpClient without a cookie store (`setCookieStore(null)`): no cookie is stored or replayed. Pinned on every engine by `TestServers.cookieIsolation`."
+    },
+    {
+      "package": "org.asynchttpclient:async-http-client",
+      "versions": [
+        "2.16.1"
+      ],
+      "status": "unreachable",
+      "ids": [
+        "GHSA-v2j5-22fr-j62r"
+      ],
+      "cves": [
+        "CVE-2026-107230"
+      ],
+      "reason": "Needs AsyncHttpClient's own logins (a `Realm`: Basic, Digest, NTLM, Kerberos) or proxy credentials: the engine configures neither. A site's credentials are plain request headers, and they never go on the `CONNECT` to a proxy (pinned by `TestServers.connectRequestHead`)."
+    },
+    {
+      "package": "org.asynchttpclient:async-http-client",
+      "versions": [
+        "2.16.1"
+      ],
+      "status": "unreachable",
+      "ids": [
+        "GHSA-x8v2-478q-2hvg"
+      ],
+      "cves": [
+        "CVE-2026-107227"
+      ],
+      "reason": "The engine opens no WebSocket."
+    },
+    {
+      "package": "com.google.protobuf:protobuf-java",
+      "versions": [
+        "3.16.1"
+      ],
+      "status": "unreachable",
+      "ids": [
+        "GHSA-4gg5-vx3j-xwc7",
+        "GHSA-735f-pc8j-v9w8",
+        "GHSA-g5ww-5jh7-63cx",
+        "GHSA-h4h5-3hr4-j3g2"
+      ],
+      "cves": [
+        "CVE-2022-3171",
+        "CVE-2022-3509",
+        "CVE-2022-3510",
+        "CVE-2024-7254"
+      ],
+      "reason": "Denial of service while PARSING protobuf input. Akka (which shades this protobuf-java in `akka-protobuf-v3`) parses protobuf only when it deserializes messages from another node - remoting, cluster, persistence, stream refs. The engines' actor systems are local: none of those Akka modules is a dependency (this page's lists show it), so no protobuf input is ever parsed. Akka 2.6.21 is the last Akka 2.6 release; the Pekko flavor's protobuf-java (4.33.5) is not affected."
+    }
+  ]
+}

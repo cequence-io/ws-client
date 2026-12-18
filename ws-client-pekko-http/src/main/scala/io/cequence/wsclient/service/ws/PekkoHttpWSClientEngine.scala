@@ -4,13 +4,15 @@ import io.cequence.wsclient.domain._
 import io.cequence.wsclient.service.{
   JsonStreamFrames,
   SourcePublishersPekko,
-  StreamErrorBody,
+  StreamedResponse,
   StreamFailures,
+  StreamedBody,
   WSClientEngine,
   WSClientInputStreamExtraPekko,
   WSClientOutputStreamExtraPekko
 }
 import io.cequence.wsclient.service.spi.TransportSettings
+import io.cequence.wsclient.stream.{AsyncStream, Bytes, SourceCompiler, SourceInterop}
 import org.apache.pekko.NotUsed
 import org.apache.pekko.actor.ActorSystem
 import org.apache.pekko.http.scaladsl.Http
@@ -25,7 +27,7 @@ import org.apache.pekko.stream.scaladsl.{Framing, Sink, Source}
 import org.apache.pekko.stream.{Materializer, SystemMaterializer}
 import org.apache.pekko.util.ByteString
 import org.slf4j.LoggerFactory
-import play.api.libs.json.{JsValue, Json}
+import play.api.libs.json.JsValue
 
 import java.io.File
 import java.net.UnknownHostException
@@ -540,6 +542,13 @@ class PekkoHttpWSClientEngine(
         allowTruncation = true
       )
     ).map(parseFrame(stripPrefix, stripSuffix))
+      // an oversized frame fails with the typed exception (since 1.2.0; the message is unchanged)
+      .mapError(
+        StreamFailures.frameTooLong(
+          serviceAndEndpoint(site, Some(endPoint)),
+          maxFrameLength.getOrElse(defaultMaxFrameLength)
+        )
+      )
       .recover(handleException(site, endPoint))
 
     // take until the end of stream marked with the structural [DONE] sentinel
@@ -547,6 +556,97 @@ class PekkoHttpWSClientEngine(
       case JsonStreamFrames.JsonFrame(json) => json
     }
   }
+
+  // backend-neutral streams as NATIVE leaves (since 1.2.0): an Akka consumer gets this engine's
+  // own Source back - no bridge; any other consumer runs it on this engine's materializer. The
+  // request fires per run (`lazySource`), not when the method is called
+  override def execJsonAsyncStream(
+    site: SiteBinding,
+    endPoint: String,
+    method: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    bodyParams: Seq[(String, Option[JsValue])],
+    extraHeaders: Seq[(String, String)],
+    framingDelimiter: String,
+    maxFrameLength: Option[Int],
+    stripPrefix: Option[String],
+    stripSuffix: Option[String]
+  ): AsyncStream[JsValue] =
+    SourceInterop.engineLeaf(
+      Source
+        .lazySource(() =>
+          execJsonStream(
+            site,
+            endPoint,
+            method,
+            endPointParam,
+            params,
+            bodyParams,
+            extraHeaders,
+            framingDelimiter,
+            maxFrameLength,
+            stripPrefix,
+            stripSuffix
+          )
+        )
+        .mapMaterializedValue(_ => NotUsed)
+    )(materializer)
+
+  override def execRawAsyncStream(
+    site: SiteBinding,
+    endPoint: String,
+    method: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    bodyParams: Seq[(String, Option[JsValue])],
+    extraHeaders: Seq[(String, String)]
+  ): AsyncStream[Bytes] =
+    SourceInterop.byteStringEngineLeaf(
+      Source
+        .lazySource(() =>
+          execRawStream(
+            site,
+            endPoint,
+            method,
+            endPointParam,
+            params,
+            bodyParams,
+            extraHeaders
+          )
+            // the Cequence taxonomy, as on the publisher path
+            .recover(handleException[ByteString](site, endPoint))
+        )
+        .mapMaterializedValue(_ => NotUsed)
+    )(materializer)
+
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      // a request that cannot be built fails the future (never the call)
+      Future
+        .fromTry(scala.util.Try(requestEntity(body)))
+        .flatMap(entity =>
+          execRequest(
+            site,
+            requestMethod(m),
+            endPoint,
+            endPointParam,
+            params,
+            extraHeaders,
+            entity,
+            acceptableStatusCodes
+          )
+        )
+    }
 
   override def execRawStream(
     site: SiteBinding,
@@ -557,8 +657,7 @@ class PekkoHttpWSClientEngine(
     bodyParams: Seq[(String, Option[JsValue])],
     extraHeaders: Seq[(String, String)]
   ): Source[ByteString, NotUsed] = {
-    val httpMethod =
-      HttpMethods.getForKey(method.toUpperCase).getOrElse(HttpMethod.custom(method))
+    val httpMethod = requestMethod(method.toUpperCase(java.util.Locale.ROOT))
 
     val entity: RequestEntity =
       if (bodyParams.nonEmpty) jsonEntity(toJsBodyObject(bodyParams)) else HttpEntity.Empty
@@ -568,29 +667,90 @@ class PekkoHttpWSClientEngine(
 
     val svc = serviceAndEndpoint(site, Some(endPoint))
 
-    // never expose an error page as stream data: a non-2xx status fails the stream with a
-    // bounded diagnostic
-    val source = singleRequestWithTimeout(request).flatMap { response =>
-      if (response.status.isSuccess())
-        Future.successful(response.entity.dataBytes)
-      else
-        StreamErrorBody
-          .read(response.entity.dataBytes, errorBodyReadTimeout)
-          .map(errorBody =>
-            Source.failed[ByteString](
-              EngineSupport.streamStatusException(svc, response.status.intValue, errorBody)
-            )
-          )
-    }
+    // a non-2xx status fails the stream with a bounded diagnostic
+    val source =
+      streamedResponse(request, _ / 100 == 2).map(_.bodyOrFailure(svc))
 
-    Source
-      .futureSource(source)
-      .log(s"$svc: execRawStream failed")
-      .recover { case e: Throwable =>
-        streamLogger.error(s"$svc: execRawStream failed: ${e.getMessage}.")
-        throw e
-      }
-      .mapMaterializedValue(_ => NotUsed)
+    // a run that ends before the response head arrived still aborts the request at once
+    // (`StreamedBody` - otherwise only pekko-http's response-entity-subscription-timeout
+    // would, with a warning). A failure is logged once, by its kind (`StreamFailures.log`: a
+    // non-2xx status at DEBUG, anything else at ERROR) - no `.log` stage: it would log every
+    // body chunk at DEBUG
+    StreamedBody.of(source).recover { case e: Throwable =>
+      StreamFailures.log(streamLogger, s"$svc: execRawStream failed: ${e.getMessage}.", e)
+      throw e
+    }
+  }
+
+  // the response's head first, then its body (`execStreamRichCall`), as a NATIVE leaf (an
+  // Akka / Pekko consumer gets this Source): the request is sent per run, its body never
+  // exposed before the status was checked; a run that ends before the head arrived aborts the
+  // request (`StreamedBody`), as on the raw stream
+  override protected[wsclient] def responsePartStream(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)],
+    acceptable: Int => Boolean
+  ): AsyncStream[ResponsePart] =
+    SourceInterop.engineLeaf[ResponsePart](
+      Source
+        .lazySource(() =>
+          // a request that cannot be built fails the run with that exception itself - outside
+          // the taxonomy `recover`, which is for the failures of a request that was sent
+          scala.util.Try(
+            buildRequest(
+              site,
+              requestMethod(method),
+              endPoint,
+              endPointParam,
+              params,
+              extraHeaders,
+              requestEntity(body)
+            )
+          ) match {
+            case scala.util.Failure(e) => Source.failed[ResponsePart](e)
+            case scala.util.Success(request) =>
+              StreamedBody
+                .of[ResponsePart](streamedResponse(request, acceptable).map(_.parts))
+                .recover(handleException[ResponsePart](site, endPoint))
+          }
+        )
+        .mapMaterializedValue(_ => NotUsed)
+    )(materializer)
+
+  // a streaming request's response, once its status and headers arrived (the raw and the
+  // head-first streams)
+  private def streamedResponse(
+    request: HttpRequest,
+    acceptable: Int => Boolean
+  ): Future[StreamedResponse] =
+    singleRequestWithTimeout(request).flatMap(response =>
+      StreamedResponse.of(
+        response.status.intValue,
+        headerMap(response),
+        response.entity.dataBytes,
+        acceptable,
+        errorBodyReadTimeout
+      )
+    )
+
+  // the response headers - with the entity-bound Content-Type and Content-Length, which
+  // pekko-http keeps out of them (as the other engines report them). A non-empty body sent
+  // without a Content-Type is application/octet-stream to pekko-http (RFC 9110 8.3), and so
+  // reported
+  private def headerMap(response: HttpResponse): Map[String, Seq[String]] = {
+    val entityHeaders =
+      (if (response.entity.contentType == ContentTypes.NoContentType) Nil
+       else Seq("Content-Type" -> response.entity.contentType.value)) ++
+        response.entity.contentLengthOption.map(length => "Content-Length" -> length.toString)
+
+    (response.headers.map(header => header.name -> header.value) ++ entityHeaders)
+      .groupBy(_._1)
+      .map { case (name, values) => name -> values.map(_._2) }
   }
 
   // frame semantics (data:-prefix, [DONE], strip, error mapping) live in the shared,
@@ -605,8 +765,6 @@ class PekkoHttpWSClientEngine(
   ): JsonStreamFrames.FrameResult = {
     val string = byteString.utf8String
 
-    streamLogger.debug(s"Unmarshalling JSON: $string")
-
     JsonStreamFrames.parseFrame(string, stripPrefix, stripSuffix)
   }
 
@@ -616,12 +774,66 @@ class PekkoHttpWSClientEngine(
   ): PartialFunction[Throwable, T] =
     StreamFailures.handle(serviceAndEndpoint(site, Some(endPoint)), streamLogger)
 
+  // pekko-http parses and re-renders the URL: the wire form is pekko-http's rendering of it
+  override def wireUrl(
+    site: SiteBinding,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil
+  ): String =
+    requestUri(site, site.requestContextFn(), endPoint, endPointParam, params).toString
+
+  private def requestUri(
+    site: SiteBinding,
+    requestContext: WsRequestContext,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])]
+  ): Uri = {
+    val extraStringParams = requestContext.extraParams.map { case (tag, value) =>
+      (tag, Some(value))
+    }
+    val definedParams = (params ++ extraStringParams).collect { case (key, Some(value)) =>
+      (key, value.toString)
+    }
+
+    // merge with any query already embedded in coreUrl/endPoint (e.g. ?api-version=...) -
+    // withQuery alone would REPLACE it
+    val baseUri = Uri(site.createURL(Some(endPoint), endPointParam))
+    if (definedParams.isEmpty) baseUri
+    else baseUri.withQuery(Uri.Query(baseUri.query() ++ definedParams: _*))
+  }
+
   /////////
   // Aux //
   /////////
 
+  private def requestMethod(method: String): HttpMethod =
+    HttpMethods.getForKey(method).getOrElse(HttpMethod.custom(method))
+
+  // an `execRich` body: JSON as every JSON body; text and bytes unchanged, with their type (a
+  // caller-provided Content-Type replaces it in buildRequest)
+  private def requestEntity(body: RequestBody): RequestEntity = body match {
+    case RequestBody.Empty                   => HttpEntity.Empty
+    case RequestBody.Json(json)              => jsonEntity(json)
+    case RequestBody.Text(text, mediaType)   => bytesEntity(Bytes.utf8(text), mediaType)
+    case RequestBody.Binary(data, mediaType) => bytesEntity(data, mediaType)
+  }
+
+  private def bytesEntity(
+    bytes: Bytes,
+    mediaType: String
+  ): RequestEntity = {
+    val contentType = ContentType.parse(mediaType) match {
+      case Right(parsed) => parsed
+      case Left(_) =>
+        throw new CequenceWSException(s"Invalid Content-Type of the request body: $mediaType")
+    }
+    HttpEntity(contentType, SourceCompiler.ToByteString(bytes))
+  }
+
   private def jsonEntity(body: JsValue): RequestEntity =
-    HttpEntity(ContentTypes.`application/json`, Json.stringify(body))
+    HttpEntity(ContentTypes.`application/json`, renderJsonBody(body))
 
   private def multipartEntity(
     fileParams: Seq[(String, File, Option[String])],
@@ -671,7 +883,7 @@ class PekkoHttpWSClientEngine(
         )
       }
 
-      Multipart.FormData((dataParts ++ fileParts): _*).toEntity()
+      Multipart.FormData((dataParts ++ fileParts): _*).toEntity
     }
   }
 
@@ -690,20 +902,7 @@ class PekkoHttpWSClientEngine(
     entity: RequestEntity
   ): HttpRequest = {
     val requestContext = site.requestContextFn()
-
-    val extraStringParams = requestContext.extraParams.map { case (tag, value) =>
-      (tag, Some(value))
-    }
-    val definedParams = (params ++ extraStringParams).collect { case (key, Some(value)) =>
-      (key, value.toString)
-    }
-
-    // merge with any query already embedded in coreUrl/endPoint (e.g. ?api-version=...) -
-    // withQuery alone would REPLACE it
-    val baseUri = Uri(site.createURL(Some(endPoint), endPointParam))
-    val uri =
-      if (definedParams.isEmpty) baseUri
-      else baseUri.withQuery(Uri.Query(baseUri.query() ++ definedParams: _*))
+    val uri = requestUri(site, requestContext, endPoint, endPointParam, params)
 
     val allHeaders = requestContext.authHeaders ++ extraHeaders
 
@@ -723,7 +922,21 @@ class PekkoHttpWSClientEngine(
     HttpRequest(method = method, uri = uri, headers = headers, entity = finalEntity)
   }
 
-  private def singleRequestWithTimeout(request: HttpRequest): Future[HttpResponse] = {
+  // every request goes out here. In a JVM whose TLS cannot start an https request is never
+  // handed to pekko-http - nor an http one where creating a TLS engine fails already (Java 21+):
+  // pekko-http's connection pool creates one for every connection (TLSPlacebo), and the JDK's
+  // fatal error would reach Pekko's jvm-exit-on-fatal-error, which stops the JVM
+  private def singleRequestWithTimeout(request: HttpRequest): Future[HttpResponse] =
+    TlsPreflight.failureForAnyRequest(
+      request.uri.toString,
+      defaultContext = true, // pekko-http connects with the JVM's default TLS context
+      "pekko-http sets up TLS for every connection"
+    ) match {
+      case Some(tlsFailure) => Future.failed(tlsFailure)
+      case None             => sendWithTimeout(request)
+    }
+
+  private def sendWithTimeout(request: HttpRequest): Future[HttpResponse] = {
     val responseFuture = http.singleRequest(request, settings = poolSettings)
 
     timeouts.requestTimeout.map { ms =>
@@ -765,19 +978,23 @@ class PekkoHttpWSClientEngine(
       val readTimeout = timeouts.readTimeout.getOrElse(defaultReadoutTimeout)
 
       rawResponse.entity.toStrict(readTimeout.millis).map { strictEntity =>
-        val body = strictEntity.data.utf8String
+        // the text is UTF-8, as before; the raw bytes kept where they differ (binary-safe `bytes`)
+        val body = ResponseBodies(
+          strictEntity.data.toArrayUnsafe(),
+          java.nio.charset.StandardCharsets.UTF_8,
+          serviceName(site),
+          Some(endPoint)
+        )
 
         val response =
           if (acceptableStatusCodes.contains(rawResponse.status.intValue))
-            Some(StringBackedResponse(body, serviceName(site), Some(endPoint)))
+            Some(body)
           else None
 
         SimpleRichResponse(
           response,
-          status = StatusData(rawResponse.status.intValue, body),
-          headers = rawResponse.headers.groupBy(_.name).map { case (name, headers) =>
-            name -> headers.map(_.value)
-          }
+          status = StatusData(rawResponse.status.intValue, body.string),
+          headers = headerMap(rawResponse)
         )
       }
     }.recover(recoverErrors(site)(serviceAndEndpoint(site, Some(endPoint))))
@@ -857,13 +1074,13 @@ object PekkoHttpWSClientEngine {
       {
         case e: TimeoutException =>
           throw new CequenceWSTimeoutException(
-            s"${serviceEndPointName} timed out: ${e.getMessage}."
+            s"${serviceEndPointName} timed out: ${ThrowableUtil.describe(e)}."
           )
         case e: Exception
             if ThrowableUtil.hasCause(e, classOf[UnknownHostException]) ||
               ThrowableUtil.hasCause(e, classOf[UnresolvedAddressException]) =>
           throw new CequenceWSUnknownHostException(
-            s"${serviceEndPointName} cannot resolve a host name: ${e.getMessage}."
+            s"${serviceEndPointName} cannot resolve a host name: ${ThrowableUtil.describe(e)}."
           )
       }
   }

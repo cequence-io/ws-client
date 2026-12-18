@@ -13,8 +13,9 @@ import io.cequence.wsclient.service.spi.{
   TransportSettings,
   WSClientEngineRegistry
 }
-import io.cequence.wsclient.testkit.LatchedSubscriber
+import io.cequence.wsclient.testkit.{AsyncStreamContract, LatchedSubscriber}
 import io.cequence.wsclient.testkit.TestServers.{
+  asyncStreamContract,
   CookieIsolation,
   cookieIsolation,
   MultipartInjection,
@@ -55,6 +56,149 @@ class PekkoHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
   }
 
   s"$expectedEngineId provider" should {
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
+    "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers
+          .restrictedHeaders(engine) shouldBe a[Right[_, _]]
+      finally engine.close()
+    }
+
+    "keep a buffered response's raw bytes (Response.bytes)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try {
+        val (intact, latin1) = io.cequence.wsclient.testkit.TestServers.bufferedBytes(engine)
+        intact shouldBe true
+        info(s"Latin-1 text decoded as: $latin1")
+      } finally engine.close()
+    }
+
+    "serve its AsyncStreams as native Sources: cold, no bridge, typed frame overflow" in {
+      val requests = new java.util.concurrent.atomic.AtomicInteger()
+      io.cequence.wsclient.testkit.TestServers.withServer(
+        "/sse" -> io.cequence.wsclient.testkit.TestServers
+          .sse("data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: [DONE]\n\n", requests),
+        "/big" -> io.cequence.wsclient.testkit.TestServers.sse("data: " + "1" * 300 + "\n\n")
+      ) { port =>
+        val engine =
+          WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+        val runSystem = org.apache.pekko.actor.ActorSystem("native-leaf-spec")
+        implicit val runMaterializer: org.apache.pekko.stream.Materializer =
+          org.apache.pekko.stream.Materializer(runSystem)
+        try {
+          import io.cequence.wsclient.stream.SourceInterop._
+          import io.cequence.wsclient.stream.StreamDiagnostics.counted
+          import scala.concurrent.Await
+          import scala.concurrent.duration._
+
+          val site = io.cequence.wsclient.domain.SiteBinding(s"http://localhost:$port")
+          val stream =
+            engine.execJsonAsyncStream(site, "sse", "GET").map(json => (json \ "n").as[Int])
+          stream.describe should startWith("native(pekko)")
+          Thread.sleep(100)
+          requests.get() shouldBe 0 // cold
+
+          val (source, bridges) = counted(stream.toSource)
+          Await.result(
+            source.runWith(org.apache.pekko.stream.scaladsl.Sink.seq),
+            30.seconds
+          ) shouldBe Seq(1, 2)
+          Await.result(
+            source.runWith(org.apache.pekko.stream.scaladsl.Sink.seq),
+            30.seconds
+          ) shouldBe Seq(1, 2)
+          bridges.get shouldBe 0
+          requests.get() shouldBe 2 // a request per run
+
+          // raw bytes: the engine's own ByteString source, without a bridge
+          val (raw, rawBridges) =
+            counted(engine.execRawAsyncStream(site, "sse", "GET").toByteStringSource)
+          Await.result(
+            raw.runWith(org.apache.pekko.stream.scaladsl.Sink.fold(0)(_ + _.length)),
+            30.seconds
+          ) should be > 0
+          rawBridges.get shouldBe 0
+
+          // a download: its 404 preflight runs in pekko streams too, so the body stays the
+          // engine's own source - through a materializer of another actor system as well
+          val (download, downloadBridges) = counted {
+            val body = Await
+              .result(AsyncStreamContract.streamedDownload(engine, site, "sse"), 30.seconds)
+              .get
+            body.describe shouldBe "native(pekko) -> mapError"
+            body.toByteStringSource
+          }
+          Await.result(
+            download.runWith(org.apache.pekko.stream.scaladsl.Sink.fold(0)(_ + _.length)),
+            30.seconds
+          ) should be > 0
+          downloadBridges.get shouldBe 0
+          Await.result(
+            AsyncStreamContract.streamedDownload(engine, site, "missing"),
+            30.seconds
+          ) shouldBe None
+
+          // consumed outside the backend: the engine's materializer runs it (one bridge)
+          val (neutral, neutralBridges) = counted(stream.runToSeq)
+          Await.result(neutral, 30.seconds) shouldBe Seq(1, 2)
+          neutralBridges.get shouldBe 1
+
+          // an oversized frame fails with the typed exception
+          val oversized =
+            engine.execJsonAsyncStream(site, "big", "GET", maxFrameLength = Some(100))
+          val failure = scala.util.Try(Await.result(oversized.runToSeq, 30.seconds)).failed.get
+          failure shouldBe a[io.cequence.wsclient.domain.CequenceWSFrameTooLongException]
+          failure
+            .asInstanceOf[io.cequence.wsclient.domain.CequenceWSFrameTooLongException]
+            .maxFrameLength shouldBe 100
+        } finally {
+          engine.close()
+          runSystem.terminate()
+          ()
+        }
+      }
+    }
+
+    "honor the rich-request contract (any method and body, status and headers first)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            io.cequence.wsclient.testkit.RichRequestContract.expectedStreaming
+          ) shouldBe empty
+      finally engine.close()
+    }
+
+    "honor the AsyncStream contract (cold, framing, cancel, downloads, wire format)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      // the engine's streams are native leaves: a neutral consumer bridges once per stream
+      try
+        asyncStreamContract(engine) shouldBe AsyncStreamContract.expected.copy(
+          endpointQueryVerbatim = false,
+          neutralBridges = 2,
+          downloadPlan = "native(pekko) -> mapError"
+        )
+      finally engine.close()
+    }
 
     "be discovered via ServiceLoader with the expected id and capabilities" in {
       val providers = WSClientEngineRegistry.providers
@@ -140,6 +284,45 @@ class PekkoHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try queryEncoding(engine) shouldBe QueryEncoding.expected
       finally engine.close()
+    }
+
+    "send every value of a repeated header name" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.repeatedHeaders(engine) shouldBe
+          Seq("first-2025-01-01", "second", "third")
+      finally engine.close()
+    }
+
+    "let a per-call Content-Type and Accept-Encoding override, not join" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.headerOverrides(engine) shouldBe
+          (Seq("application/x-www-form-urlencoded") -> Seq("identity"))
+      finally engine.close()
+    }
+
+    "describe a refused connection and an unresolvable host" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.connectionFailures(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "never put a caller-supplied line break on the wire (no header or request injection)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.lineBreakInjection(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "give the same responses, status handling and failures through its calls (AsyncCall)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.callTwins(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "be discovered and work on a thread whose context class loader cannot see ws-client" in {
+      io.cequence.wsclient.testkit.TestServers
+        .foreignContextClassLoader(expectedEngineId) shouldBe empty
     }
 
     "fail a call whose response stalls after the headers within the request / read timeout" in {

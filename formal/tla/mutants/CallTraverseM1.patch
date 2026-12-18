@@ -1,0 +1,11 @@
+--- a/CallTraverse.tla	2026-11-30 16:20:43.819951248 +0100
++++ b/CallTraverse.tla	2026-11-30 16:20:43.836951275 +0100
+@@ -63,7 +63,7 @@
+ procedure Launch(idx)
+ variables added = FALSE;
+ begin
+-LA1: if ~finished then
++LA1: if TRUE then                      \* (mutant) a launch racing the end still adds the child
+        addedAfterFinish := addedAfterFinish \/ finished;  \* only a mutant gets here finished
+        running := running \cup {idx};
+        addedAny := addedAny \cup {idx};

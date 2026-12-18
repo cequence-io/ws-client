@@ -6,26 +6,28 @@ import io.cequence.wsclient.service.{
   WSClientEngine,
   WSClientOutputStreamCore
 }
-import io.cequence.wsclient.service.spi.TransportSettings
+import io.cequence.wsclient.service.spi.{HttpVersion, TransportSettings}
 import io.cequence.wsclient.stream.{
   BoundedBodyReader,
   DeferredPublisher,
   ErrorMappedPublisher,
-  FuturePublisher,
+  AsyncStream,
+  Bytes,
   StreamTransformers,
   TransformPublisher
 }
-import play.api.libs.json.{JsValue, Json}
+import play.api.libs.json.JsValue
 
 import java.io.File
 import java.net.http.HttpRequest.BodyPublishers
 import java.net.http.HttpResponse.BodyHandlers
 import java.net.http.{HttpClient, HttpRequest, HttpResponse, HttpTimeoutException}
-import java.net.{ConnectException, URI, URLEncoder, UnknownHostException}
+import java.net.{ConnectException, URI, URISyntaxException, URLEncoder, UnknownHostException}
 import java.nio.channels.UnresolvedAddressException
 import java.time.Duration
 import java.util.concurrent.{CompletableFuture, CompletionException, CompletionStage}
 import scala.concurrent.{blocking, ExecutionContext, Future, Promise}
+import scala.util.control.NonFatal
 
 /**
  * A dependency-free, SITE-STATELESS engine backed by the JDK 11+ `java.net.http.HttpClient` -
@@ -80,7 +82,16 @@ final class JdkWSClientEngine private[ws] (
       val (host, port) = ProxyUrlUtil.hostAndPort(proxyUrl)
       builder.proxy(java.net.ProxySelector.of(new java.net.InetSocketAddress(host, port)))
     }
-    builder.build()
+    transportSettings.httpVersion.foreach {
+      case HttpVersion.Http11 => builder.version(HttpClient.Version.HTTP_1_1)
+      case HttpVersion.Http2  => builder.version(HttpClient.Version.HTTP_2)
+    }
+    // on Java 21+ building the client initializes TLS: a JVM whose TLS cannot start fails it
+    // with a LinkageError - fatal to Scala, so it would escape the caller's future
+    try builder.build()
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("create the HTTP client", e)
+    }
   }
 
   // java.net.http has no defaults of its own - without the per-field resolution a
@@ -160,13 +171,13 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
-    execWithJsonBody(
+    execWithBody(
       site,
       "POST",
       endPoint,
       endPointParam,
       params,
-      body,
+      RequestBody.Json(body),
       extraHeaders,
       acceptableStatusCodes
     )
@@ -209,7 +220,7 @@ final class JdkWSClientEngine private[ws] (
       s"${encode(key)}=${encode(value.toString)}"
     }.mkString("&")
 
-    val request = requestBuilder(
+    def request = requestBuilder(
       site,
       endPoint,
       endPointParam,
@@ -273,13 +284,13 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
-    execWithJsonBody(
+    execWithBody(
       site,
       "PATCH",
       endPoint,
       endPointParam,
       params,
-      toJsBodyObject(bodyParams),
+      RequestBody.Json(toJsBodyObject(bodyParams)),
       extraHeaders,
       acceptableStatusCodes
     )
@@ -316,13 +327,13 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)] = Nil,
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
-    execWithJsonBody(
+    execWithBody(
       site,
       "PUT",
       endPoint,
       endPointParam,
       params,
-      body,
+      RequestBody.Json(body),
       extraHeaders,
       acceptableStatusCodes
     )
@@ -425,73 +436,156 @@ final class JdkWSClientEngine private[ws] (
   ): java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer] =
     // deferred: the request fires only when the first subscriber arrives (cold publisher),
     // mirroring the blueprint laziness of the Source-typed engines
-    new DeferredPublisher(() => {
-      val builder = requestBuilder(
-        site,
-        endPoint,
-        endPointParam,
-        params,
-        extraHeaders,
-        defaultContentType = if (bodyParams.nonEmpty) Some("application/json") else None
-      )
+    new DeferredPublisher(() =>
+      withoutLinkageError {
+        val body =
+          if (bodyParams.nonEmpty) RequestBody.Json(toJsBodyObject(bodyParams))
+          else RequestBody.Empty
+        val label = serviceAndEndpoint(site, Some(endPoint))
 
-      val request =
-        if (bodyParams.nonEmpty)
-          builder.method(
-            method,
-            BodyPublishers.ofString(Json.stringify(toJsBodyObject(bodyParams)))
-          )
-        else
-          builder.method(method, BodyPublishers.noBody())
+        new ErrorMappedPublisher(
+          sendForStream[java.nio.ByteBuffer](
+            streamRequest(site, method, endPoint, endPointParam, params, body, extraHeaders),
+            _ / 100 == 2
+          ) {
+            (
+              head,
+              bytes
+            ) =>
+              head.errorBody match {
+                case None => CompletableFuture.completedFuture(bytes)
+                // never expose an error page as stream data
+                case Some(errorBody) =>
+                  CompletableFuture.failedFuture(
+                    EngineSupport.streamStatusException(label, head.code, errorBody)
+                  )
+              }
+          },
+          mapStreamError(site, endPoint)
+        )
+      }
+    )
 
-      type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
-      val label = serviceAndEndpoint(site, Some(endPoint))
-
-      // never expose an error page as stream data: a non-2xx status fails the stream with a
-      // bounded diagnostic
-      val bodyPublisher =
-        client
-          .sendAsync(request.build(), BodyHandlers.ofPublisher())
-          .thenCompose[Body](
-            new java.util.function.Function[HttpResponse[Body], CompletionStage[Body]] {
-              override def apply(response: HttpResponse[Body]): CompletionStage[Body] =
-                if (response.statusCode() / 100 == 2)
-                  CompletableFuture.completedFuture(response.body())
-                else
-                  BoundedBodyReader
-                    .utf8(
-                      new TransformPublisher(
-                        response.body(),
-                        () => new StreamTransformers.ByteBufferListFlatten
-                      ),
-                      EngineSupport.MaxErrorBodyBytes,
-                      errorBodyReadTimeoutMs
+  // the response's head first, then its body (`execStreamRichCall`) - as the raw stream
+  override protected[wsclient] def responsePartStream(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)],
+    acceptable: Int => Boolean
+  ): AsyncStream[ResponsePart] =
+    AsyncStream.fromPublisher[ResponsePart](() =>
+      new DeferredPublisher[ResponsePart](() =>
+        withoutLinkageError {
+          new ErrorMappedPublisher[ResponsePart](
+            sendForStream[ResponsePart](
+              streamRequest(site, method, endPoint, endPointParam, params, body, extraHeaders),
+              acceptable
+            ) {
+              (
+                head,
+                bytes
+              ) =>
+                CompletableFuture
+                  .completedFuture[java.util.concurrent.Flow.Publisher[ResponsePart]](
+                    new HeadFirstPublisher[ResponsePart, java.nio.ByteBuffer](
+                      head,
+                      bytes,
+                      buffer => ResponseChunk(Bytes.fromByteBuffer(buffer))
                     )
-                    .thenCompose[Body](
-                      new java.util.function.Function[String, CompletionStage[Body]] {
-                        override def apply(errorBody: String): CompletionStage[Body] =
-                          CompletableFuture.failedFuture[Body](
-                            EngineSupport
-                              .streamStatusException(label, response.statusCode(), errorBody)
-                          )
-                      }
-                    )
-            }
+                  )
+            },
+            mapStreamError(site, endPoint)
+          )
+        }
+      )
+    )
+
+  private def streamRequest(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)]
+  ): HttpRequest =
+    requestBuilder(
+      site,
+      endPoint,
+      endPointParam,
+      params,
+      extraHeaders,
+      defaultContentType = body.contentType
+    ).method(method, bodyPublisher(body)).build()
+
+  // sends a streaming request; its publisher is what `publisher` makes of the response's head
+  // and body, once the status and headers arrived. For an acceptable status the body is the
+  // response's (nothing bounds it after the head but the idle timeout); for any other the head
+  // carries a bounded diagnostic of the body and the body is empty. Only the failures of the
+  // request that was sent come through the publisher (a request that cannot be built throws:
+  // the caller's DeferredPublisher signals that exception itself). A cancel before the head
+  // cancels the exchange (aborted on Java 16+); after it, the body
+  private def sendForStream[T](
+    request: HttpRequest,
+    acceptable: Int => Boolean
+  )(
+    publisher: (
+      ResponseHead,
+      java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer]
+    ) => CompletionStage[java.util.concurrent.Flow.Publisher[T]]
+  ): java.util.concurrent.Flow.Publisher[T] = {
+    type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
+    type Published = java.util.concurrent.Flow.Publisher[T]
+
+    val sent = client.sendAsync(request, BodyHandlers.ofPublisher())
+    val published = sent.thenCompose[Published](
+      new java.util.function.Function[HttpResponse[Body], CompletionStage[Published]] {
+        override def apply(response: HttpResponse[Body]): CompletionStage[Published] = {
+          val head = ResponseHead(response.statusCode(), headersToMap(response), None)
+          val bytes = new TransformPublisher(
+            response.body(),
+            () => new StreamTransformers.ByteBufferListFlatten
           )
 
-      new ErrorMappedPublisher(
-        new TransformPublisher(
-          // nothing bounds a stream's body after the headers but this idle timeout
-          new IdleTimeoutPublisher(
-            new FuturePublisher(bodyPublisher),
-            streamIdleTimeoutMs,
-            s"no stream data received for $streamIdleTimeoutMs ms"
-          ),
-          () => new StreamTransformers.ByteBufferListFlatten
-        ),
-        mapStreamError(site, endPoint)
-      )
-    })
+          if (acceptable(head.code))
+            publisher(
+              head,
+              new IdleTimeoutPublisher(
+                bytes,
+                streamIdleTimeoutMs,
+                s"no stream data received for $streamIdleTimeoutMs ms"
+              )
+            )
+          else
+            BoundedBodyReader
+              .utf8(bytes, EngineSupport.MaxErrorBodyBytes, errorBodyReadTimeoutMs)
+              .thenCompose[Published](
+                new java.util.function.Function[String, CompletionStage[Published]] {
+                  override def apply(errorBody: String): CompletionStage[Published] =
+                    publisher(
+                      head.copy(errorBody = Some(errorBody)),
+                      HeadFirstPublisher.empty[java.nio.ByteBuffer]
+                    )
+                }
+              )
+        }
+      }
+    )
+
+    new CancellableFuturePublisher[T](published, () => { sent.cancel(true); () })
+  }
+
+  // the stream path's form of execRequest's LinkageError case: an exception instead, which the
+  // publisher signals - the error itself would escape it, and the subscriber never hear
+  private def withoutLinkageError[T](body: => T): T =
+    try body
+    catch {
+      case e: LinkageError => throw TlsPreflight.linkageFailure("send the request", e)
+    }
 
   // mirrors the akka/pekko engines' stream handleException taxonomy
   private def mapStreamError(
@@ -507,21 +601,27 @@ final class JdkWSClientEngine private[ws] (
       // Reactive Streams contract violations (e.g. a second subscription to a one-shot
       // publisher) are caller errors, not transport failures - pass them through unmapped
       case ise: IllegalStateException => ise
+      // java.net.http's exceptions often carry no message: describe them from the cause chain;
+      // the original is the cause of every mapped failure
       case e: HttpTimeoutException =>
-        new CequenceWSTimeoutException(s"$label: Time out. ${e.getMessage}.")
+        new CequenceWSTimeoutException(s"$label: Time out. ${ThrowableUtil.describe(e)}.", e)
       case e: java.util.concurrent.TimeoutException =>
-        new CequenceWSTimeoutException(s"$label: Time out. ${e.getMessage}.")
+        new CequenceWSTimeoutException(s"$label: Time out. ${ThrowableUtil.describe(e)}.", e)
       case e: UnknownHostException =>
         new CequenceWSUnknownHostException(
-          s"$label: Host name cannot be resolved. ${e.getMessage}."
+          s"$label: Host name cannot be resolved. ${ThrowableUtil.describe(e)}.",
+          e
         )
       case e: ConnectException
           if ThrowableUtil.hasCause(e, classOf[UnresolvedAddressException]) =>
         new CequenceWSUnknownHostException(
-          s"$label: Host name cannot be resolved. ${e.getMessage}."
+          s"$label: Host name cannot be resolved. ${ThrowableUtil.describe(e)}.",
+          e
         )
+      case e: ConnectException =>
+        new CequenceWSException(s"$label: Cannot connect. ${ThrowableUtil.describe(e)}.", e)
       case e: Throwable =>
-        new CequenceWSException(s"$label: Fatal problem! ${e.getMessage}.")
+        new CequenceWSException(s"$label: Fatal problem! ${ThrowableUtil.describe(e)}.", e)
     }
   }
 
@@ -529,24 +629,58 @@ final class JdkWSClientEngine private[ws] (
   // Aux //
   /////////
 
-  private def execWithJsonBody(
+  override def execRich(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String] = None,
+    params: Seq[(String, Option[Any])] = Nil,
+    body: RequestBody = RequestBody.Empty,
+    extraHeaders: Seq[(String, String)] = Nil,
+    acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
+  ): Future[RichResponse] =
+    WSClientEngine.withRequestMethod(method, body) { m =>
+      execWithBody(
+        site,
+        m,
+        endPoint,
+        endPointParam,
+        params,
+        body,
+        extraHeaders,
+        acceptableStatusCodes
+      )
+    }
+
+  // JSON rendered as every JSON body; text and bytes unchanged
+  private def bodyPublisher(body: RequestBody): HttpRequest.BodyPublisher = body match {
+    case RequestBody.Empty         => BodyPublishers.noBody()
+    case RequestBody.Json(json)    => BodyPublishers.ofString(renderJsonBody(json))
+    case RequestBody.Text(text, _) => BodyPublishers.ofString(text) // UTF-8
+    case RequestBody.Binary(data, _) =>
+      BodyPublishers.ofByteArray(data.unsafeArray, data.unsafeOffset, data.length)
+  }
+
+  // a request with a body of any kind (the JSON calls send RequestBody.Json), its type sent
+  // unless the caller sent one
+  private def execWithBody(
     site: SiteBinding,
     method: String,
     endPoint: String,
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
-    body: JsValue,
+    body: RequestBody,
     extraHeaders: Seq[(String, String)],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] = {
-    val request = requestBuilder(
+    def request = requestBuilder(
       site,
       endPoint,
       endPointParam,
       params,
       extraHeaders,
-      defaultContentType = Some("application/json")
-    ).method(method, BodyPublishers.ofString(Json.stringify(body)))
+      defaultContentType = body.contentType
+    ).method(method, bodyPublisher(body))
 
     execRequest(site, request, Some(endPoint), acceptableStatusCodes)
   }
@@ -561,7 +695,7 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] = {
-    val request = requestBuilder(
+    def request = requestBuilder(
       site,
       endPoint,
       endPointParam,
@@ -602,7 +736,9 @@ final class JdkWSClientEngine private[ws] (
         (boundary, MultipartBodyBuilder.buildInMemory(formData, boundary))
       }
     }.flatMap { case (boundary, bytes) =>
-      val request = requestBuilder(
+      // built inside execRequest (by name), as on every other call: a request that cannot be
+      // built is then offered to the site's recoverErrors too
+      def request = requestBuilder(
         site,
         endPoint,
         endPointParam,
@@ -628,21 +764,23 @@ final class JdkWSClientEngine private[ws] (
     val extraStringParams = requestContext.extraParams.map { case (tag, value) =>
       (tag, Some(value))
     }
-    val paramsString = (params ++ extraStringParams).collect { case (tag, Some(value)) =>
-      s"${encode(tag)}=${encode(value.toString)}"
-    }.mkString("&")
 
-    val url = {
-      val base = site.createURL(Some(endPoint), endPointParam)
-      if (paramsString.isEmpty) base
-      // append with '&' when the URL already carries a query (e.g. Azure-style ?api-version=...)
-      else base + (if (base.contains("?")) "&" else "?") + paramsString
-    }
+    // RFC 3986-encoded parameters (%20 for a space; up to 1.1.5 form encoding, '+'), appended
+    // with '&' to a query the endpoint string carries - which is sent byte for byte (`wireUrl`)
+    val url = WireFormat.url(
+      site.createURL(Some(endPoint), endPointParam),
+      params ++ extraStringParams
+    )
+    // an https request in a JVM whose TLS cannot start fails here, with the cause named
+    // (java.net.http connects with the JVM's default TLS context)
+    TlsPreflight.check(url, defaultContext = true)
 
-    val builder = HttpRequest.newBuilder(URI.create(url))
+    val builder = HttpRequest.newBuilder(requestUri(url, site, endPoint))
     timeouts.requestTimeout.foreach(ms => builder.timeout(Duration.ofMillis(ms)))
 
-    val allHeaders = requestContext.authHeaders ++ extraHeaders
+    // java.net.http refuses Host, Connection, Content-Length, Expect, Upgrade from a caller
+    val allHeaders =
+      JdkRestrictedHeaders.filter(requestContext.authHeaders ++ extraHeaders)
     allHeaders.foreach { case (key, value) =>
       // setHeader for Content-Type - `header` appends, which would send two Content-Type
       // headers once the body-implied default is added below (or the caller repeats it)
@@ -654,52 +792,101 @@ final class JdkWSClientEngine private[ws] (
     builder
   }
 
+  // URI.create's message quotes the whole URL - whose query may hold an API key: only the
+  // reason and the position are reported
+  // the URL never enters a message (query params may hold API keys): java.net.http's own checks
+  // quote it whole - URI's syntax error, and HttpRequest.newBuilder's "unsupported URI <url>"
+  // for a URI without a host (e.g. a host name with '_', which URI parses as a registry-based
+  // authority) or without an http / https scheme - so both are checked here first
+  private def requestUri(
+    url: String,
+    site: SiteBinding,
+    endPoint: String
+  ): URI = {
+    def invalid(reason: String) =
+      new CequenceWSException(
+        s"${serviceAndEndpoint(site, Some(endPoint))}: Invalid request URL. $reason."
+      )
+
+    val uri =
+      try new URI(url)
+      catch {
+        case e: URISyntaxException => throw invalid(s"${e.getReason} at index ${e.getIndex}")
+      }
+    val scheme = Option(uri.getScheme).map(_.toLowerCase(java.util.Locale.ROOT))
+
+    if (!scheme.exists(s => s == "http" || s == "https"))
+      throw invalid("The scheme must be http or https")
+    if (uri.getHost == null)
+      throw invalid("No valid host name (letters, digits, '-' and '.' only)")
+    uri
+  }
+
   private def isContentType(headerName: String) = headerName.equalsIgnoreCase("Content-Type")
 
+  // `request` is built here: a request that cannot be built (an invalid URL, a throwing
+  // request-context function) fails the future, never the call
   private def execRequest(
     site: SiteBinding,
-    request: HttpRequest.Builder,
+    request: => HttpRequest.Builder,
     endPointForLogging: Option[String],
     acceptableStatusCodes: Seq[Int]
   ): Future[RichResponse] = {
-    val promise = Promise[HttpResponse[String]]()
+    val promise = Promise[HttpResponse[Array[Byte]]]()
 
     // HttpRequest.timeout covers the wait for the headers only - bound the body by the rest of
-    // the same budget
+    // the same budget. The text is decoded as BodyHandlers.ofString does (the Content-Type's
+    // charset, else UTF-8); the raw bytes are kept where it does not reproduce them
+    // (binary-safe `Response.bytes`)
     val startNanos = System.nanoTime()
-    val handler: HttpResponse.BodyHandler[String] = responseInfo =>
+    val handler: HttpResponse.BodyHandler[Array[Byte]] = responseInfo =>
       new DeadlineBodySubscriber(
-        BodyHandlers.ofString().apply(responseInfo),
+        BodyHandlers.ofByteArray().apply(responseInfo),
         requestTimeoutMs - (System.nanoTime() - startNanos) / 1000000L,
         s"response body not received within $requestTimeoutMs ms"
       )
 
-    client.sendAsync(request.build(), handler).whenComplete {
-      (
-        response,
-        error
-      ) =>
-        if (error != null) promise.failure(unwrap(error)) else promise.success(response)
-        ()
+    try {
+      // the request first: building it checks that TLS can start (before the client exists)
+      val built = request.build()
+      client.sendAsync(built, handler).whenComplete {
+        (
+          response,
+          error
+        ) =>
+          if (error != null) promise.tryFailure(unwrap(error))
+          else promise.trySuccess(response)
+          ()
+      }
+    } catch {
+      case NonFatal(e) => promise.tryFailure(e)
+      // a class that cannot be loaded while the request is built or handed over (TLS's own
+      // such errors are caught before - the check in requestBuilder, the client): fatal to
+      // Scala, so it would be thrown at the call
+      case e: LinkageError =>
+        promise.tryFailure(TlsPreflight.linkageFailure("send the request", e))
     }
 
     promise.future.map { rawResponse =>
+      val charset = EngineSupport.charsetOf(
+        Option(rawResponse.headers.firstValue("Content-Type").orElse(null))
+      )
+      val body =
+        ResponseBodies(rawResponse.body, charset, serviceName(site), endPointForLogging)
       val response =
         if (acceptableStatusCodes.contains(rawResponse.statusCode))
-          Some(
-            StringBackedResponse(rawResponse.body, serviceName(site), endPointForLogging)
-          )
+          Some(body)
         else None
 
       SimpleRichResponse(
         response,
-        status = StatusData(rawResponse.statusCode, rawResponse.body),
+        status = StatusData(rawResponse.statusCode, body.string),
         headers = headersToMap(rawResponse)
       )
     }.recover(recoverErrors(site)(serviceAndEndpoint(site, endPointForLogging)))
   }
 
-  private def headersToMap(response: HttpResponse[String]): Map[String, Seq[String]] = {
+  private def headersToMap(response: HttpResponse[_]): Map[String, Seq[String]] = {
     val builder = Map.newBuilder[String, Seq[String]]
     response.headers.map.forEach {
       (
@@ -735,25 +922,37 @@ object JdkWSClientEngine {
   private[ws] def defaultRecoverErrors: String => PartialFunction[Throwable, RichResponse] = {
     (serviceEndPointName: String) =>
       {
+        // java.net.http's exceptions often carry no message: describe them from the cause chain
         case e: HttpTimeoutException =>
           throw new CequenceWSTimeoutException(
-            s"${serviceEndPointName} timed out: ${e.getMessage}."
+            s"${serviceEndPointName} timed out: ${ThrowableUtil.describe(e)}."
           )
         case e: java.util.concurrent.TimeoutException =>
           throw new CequenceWSTimeoutException(
-            s"${serviceEndPointName} timed out: ${e.getMessage}."
+            s"${serviceEndPointName} timed out: ${ThrowableUtil.describe(e)}."
           )
         case e: UnknownHostException =>
           throw new CequenceWSUnknownHostException(
-            s"${serviceEndPointName} cannot resolve a host name: ${e.getMessage}."
+            s"${serviceEndPointName} cannot resolve a host name: ${ThrowableUtil.describe(e)}."
           )
         // java.net.http reports a DNS failure as ConnectException caused by
         // UnresolvedAddressException, never as UnknownHostException
         case e: ConnectException
             if ThrowableUtil.hasCause(e, classOf[UnresolvedAddressException]) =>
           throw new CequenceWSUnknownHostException(
-            s"${serviceEndPointName} cannot resolve a host name: ${e.getMessage}."
+            s"${serviceEndPointName} cannot resolve a host name: ${ThrowableUtil.describe(e)}."
           )
+        // any other connect failure (a refused connection): java.net.http's ConnectException
+        // has no message ("null" up to 1.2.0). It stays a ConnectException - as on the Play,
+        // pekko-http and zio-http engines, and so a site's recoverErrors matching it still
+        // does - with a message and the original as its cause
+        case e: ConnectException =>
+          val described =
+            new ConnectException(
+              s"${serviceEndPointName} cannot connect: ${ThrowableUtil.describe(e)}."
+            )
+          described.initCause(e)
+          throw described
       }
   }
 }

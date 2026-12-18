@@ -1,0 +1,12 @@
+--- a/ZioTimeoutWait.tla
++++ b/ZioTimeoutWait.tla
+@@ -16,7 +16,8 @@
+ fair process owner = "owner"
+ begin
+ ForkTimer: live := live \cup {"timer"};
+-ForkWatcher: live := live \cup {"watcher"};
++ForkWatcher: if CallerInterruptible /\ cancelRequested then goto Return; end if;
++StartWatcher: live := live \cup {"watcher"};
+ Wait: await decision # "open" \/ (CallerInterruptible /\ cancelRequested);
+ StopTimer: live := live \ {"timer"};
+ StopWatcher: live := live \ {"watcher"};

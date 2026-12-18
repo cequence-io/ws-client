@@ -2,6 +2,7 @@ package io.cequence.wsclient.service.ws
 
 import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
 import io.cequence.wsclient.domain.{
+  CequenceWSException,
   CequenceWSTimeoutException,
   CequenceWSUnknownHostException,
   SimpleRichResponse,
@@ -11,13 +12,15 @@ import io.cequence.wsclient.domain.{
 }
 import io.cequence.wsclient.service.spi.{
   EngineCapability,
+  HttpVersion,
   TransportSettings,
   WSClientEngineRegistry
 }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
-import io.cequence.wsclient.testkit.LatchedSubscriber
+import io.cequence.wsclient.testkit.{AsyncStreamContract, LatchedSubscriber}
 import io.cequence.wsclient.testkit.TestServers.{
+  asyncStreamContract,
   CookieIsolation,
   cookieIsolation,
   MultipartInjection,
@@ -47,6 +50,99 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
   private val expectedEngineId = "jdk"
 
   s"$expectedEngineId provider" should {
+
+    "tell by the key exchange probe whether a client offers X25519MLKEM768 (both ways)" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbeWith,
+        setNamedGroups,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      import java.net.URI
+      import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+      import scala.concurrent.Future
+
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      def get(client: HttpClient)(url: String): Future[Any] =
+        Future(
+          client.send(
+            HttpRequest.newBuilder(URI.create(url)).build(),
+            HttpResponse.BodyHandlers.discarding()
+          )
+        )
+
+      // the JDK's defaults offer the hybrid first
+      keyExchangeProbeWith(X25519MLKEM768)(get(HttpClient.newHttpClient())).verdict shouldBe
+        Right(())
+
+      // a client restricted to the classical groups does not - a plain SSLSocket: java.net.http
+      // drops the named groups of the SSLParameters it is given on JDK 25 (25.0.5), JDK 27
+      // applies them
+      def classicalGet(url: String): Future[Any] = Future {
+        val uri = URI.create(url)
+        val context = javax.net.ssl.SSLContext.getInstance("TLS")
+        context.init(null, null, null)
+        val socket = context.getSocketFactory
+          .createSocket(uri.getHost, uri.getPort)
+          .asInstanceOf[javax.net.ssl.SSLSocket]
+        try {
+          val parameters = socket.getSSLParameters
+          setNamedGroups(parameters, Seq("x25519", "secp256r1"))
+          socket.setSSLParameters(parameters)
+          socket.startHandshake()
+        } finally socket.close()
+      }
+      val probe = keyExchangeProbeWith(X25519MLKEM768)(classicalGet)
+      probe.noCommonGroup shouldBe true
+      probe.verdict.isLeft shouldBe true
+    }
+
+    "negotiate the post-quantum hybrid key exchange (X25519MLKEM768) where the JDK has it" in {
+      import io.cequence.wsclient.testkit.TestServers.{
+        keyExchangeProbe,
+        tlsSupportsGroup,
+        X25519MLKEM768
+      }
+      assume(
+        tlsSupportsGroup(X25519MLKEM768),
+        s"this JDK's TLS has no $X25519MLKEM768"
+      )
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try keyExchangeProbe(engine).verdict shouldBe Right(())
+      finally engine.close()
+    }
+
+    "drop only the refused headers java.net.http derives itself (never e.g. Referer)" in {
+
+      JdkRestrictedHeaders.isRestricted("Host") shouldBe true
+
+      JdkRestrictedHeaders.isRestricted("content-length") shouldBe true
+
+      JdkRestrictedHeaders.isRestricted("Referer") shouldBe false
+
+      JdkRestrictedHeaders.isRestricted("X-Api-Key") shouldBe false
+
+    }
+
+    "send (or, on java.net.http, drop) caller-set Host / Connection headers - never fail" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers
+          .restrictedHeaders(engine) shouldBe a[Right[_, _]]
+      finally engine.close()
+    }
+
+    "keep a buffered response's raw bytes (Response.bytes)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try {
+        val (intact, latin1) = io.cequence.wsclient.testkit.TestServers.bufferedBytes(engine)
+        intact shouldBe true
+        info(s"Latin-1 text decoded as: $latin1")
+      } finally engine.close()
+    }
 
     "be discovered via ServiceLoader with the expected id and capabilities" in {
       val providers = WSClientEngineRegistry.providers
@@ -101,6 +197,99 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
       try queryEncoding(engine) shouldBe QueryEncoding.expected
       finally engine.close()
+    }
+
+    "send every value of a repeated header name" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.repeatedHeaders(engine) shouldBe
+          Seq("first-2025-01-01", "second", "third")
+      finally engine.close()
+    }
+
+    "let a per-call Content-Type and Accept-Encoding override, not join" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.TestServers.headerOverrides(engine) shouldBe
+          (Seq("application/x-www-form-urlencoded") -> Seq("identity"))
+      finally engine.close()
+    }
+
+    "describe a refused connection and an unresolvable host" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.connectionFailures(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "never put a caller-supplied line break on the wire (no header or request injection)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.lineBreakInjection(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "keep the site's credentials out of the CONNECT request to a proxy" in {
+      val head = io.cequence.wsclient.testkit.TestServers.connectRequestHead(settings =>
+        WSClientEngineRegistry(settings, Some(expectedEngineId))
+      )
+      head should startWith("CONNECT ")
+      head should not include "connect-secret-token"
+      head should not include "connect-secret-key"
+    }
+
+    "give the same responses, status handling and failures through its calls (AsyncCall)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try io.cequence.wsclient.testkit.TestServers.callTwins(engine) shouldBe empty
+      finally engine.close()
+    }
+
+    "be discovered and work on a thread whose context class loader cannot see ws-client" in {
+      io.cequence.wsclient.testkit.TestServers
+        .foreignContextClassLoader(expectedEngineId) shouldBe empty
+    }
+
+    "honor the AsyncStream contract (cold, framing, cancel, downloads, wire format)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try asyncStreamContract(engine) shouldBe AsyncStreamContract.expected
+      finally engine.close()
+    }
+
+    "honor the rich-request contract (any method and body, status and headers first)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            io.cequence.wsclient.testkit.RichRequestContract.expectedStreaming
+          ) shouldBe empty
+      finally engine.close()
+    }
+
+    "speak the configured HTTP version" in {
+      // java.net.http defaults to HTTP/2: over plain http it offers an h2c upgrade
+      def upgradeHeaderSent(settings: TransportSettings): Boolean = {
+        val upgrade = new java.util.concurrent.atomic.AtomicReference[String]("")
+        withServer("/" -> { (exchange: HttpExchange) =>
+          upgrade.set(Option(exchange.getRequestHeaders.getFirst("Upgrade")).getOrElse(""))
+          respond(exchange, 200, "{}")
+        }) { port =>
+          val engine = WSClientEngineRegistry(settings, Some(expectedEngineId))
+          try
+            Await.result(
+              engine.execGETRich(SiteBinding(s"http://localhost:$port"), "v"),
+              10.seconds
+            )
+          finally engine.close()
+        }
+        upgrade.get().contains("h2c")
+      }
+
+      upgradeHeaderSent(TransportSettings()) shouldBe true
+      upgradeHeaderSent(TransportSettings(httpVersion = Some(HttpVersion.Http2))) shouldBe true
+      upgradeHeaderSent(
+        TransportSettings(httpVersion = Some(HttpVersion.Http11))
+      ) shouldBe false
     }
 
     "fail a call whose response stalls after the headers within the request / read timeout" in {
@@ -255,6 +444,125 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
           30.seconds
         )
       }
+
+      engine.close()
+    }
+
+    "fail an invalid request URL through the future / the stream, without the URL (its query may hold a key)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val site = SiteBinding(
+        "http://localhost:9",
+        WsRequestContext(extraParams = Seq("api_key" -> "s3cr3t-key"))
+      )
+
+      // never thrown by the call itself
+      val call = engine.execGETRich(site, "not a path")
+      val failure = intercept[CequenceWSException](Await.result(call, 30.seconds))
+      failure.getMessage should include("Invalid request URL")
+      failure.getMessage should include("Illegal character in path at index")
+      failure.getMessage should not include "s3cr3t-key"
+      failure.getMessage should not include "api_key"
+
+      val posted = engine.execPOSTRich(site, "not a path", bodyParams = Seq("a" -> None))
+      intercept[CequenceWSException](Await.result(posted, 30.seconds))
+
+      val subscriber = new LatchedSubscriber[JsValue]
+      engine.execJsonStreamPublisher(site, "not a path", "POST").subscribe(subscriber)
+      subscriber.awaitDone(30) shouldBe true
+      subscriber.error.get shouldBe a[CequenceWSException]
+      subscriber.error.get.getMessage should include("Invalid request URL")
+      subscriber.error.get.getMessage should not include "s3cr3t-key"
+
+      engine.close()
+    }
+
+    // an Error that Scala treats as fatal: without care it is thrown at the call, and a
+    // stream's subscriber never hears of it
+    "fail the future and the stream when building a request ends in a LinkageError" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val site = SiteBinding(
+        "http://localhost:9",
+        requestContextFun = Some(() => throw new NoClassDefFoundError("com/example/Missing"))
+      )
+
+      val failure = intercept[CequenceWSException](
+        Await.result(engine.execGETRich(site, "ping"), 30.seconds)
+      )
+      failure.getMessage should include("Cannot send the request: ")
+      failure.getMessage should include("com/example/Missing")
+
+      val subscriber = new LatchedSubscriber[JsValue]
+      engine.execJsonStreamPublisher(site, "events", "GET").subscribe(subscriber)
+      subscriber.awaitDone(30) shouldBe true
+      subscriber.error.get.getMessage should include("Cannot send the request: ")
+
+      val streamed = intercept[CequenceWSException](
+        Await.result(engine.execRawAsyncStream(site, "events", "GET").runToSeq, 30.seconds)
+      )
+      streamed.getMessage should include("com/example/Missing")
+
+      engine.close()
+    }
+
+    "fail a URL without a valid host without quoting it (java.net.http's check quotes it whole)" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      // '_' is not a host-name character: URI parses the authority as registry-based, no host
+      val site = SiteBinding(
+        "http://my_service.internal/api",
+        WsRequestContext(extraParams = Seq("api_key" -> "s3cr3t-key"))
+      )
+
+      val failure = intercept[CequenceWSException](
+        Await.result(engine.execGETRich(site, "items"), 30.seconds)
+      )
+      failure.getMessage should include("No valid host name")
+      failure.getMessage should not include "s3cr3t-key"
+      failure.getMessage should not include "my_service"
+
+      val subscriber = new LatchedSubscriber[JsValue]
+      engine.execJsonStreamPublisher(site, "items", "POST").subscribe(subscriber)
+      subscriber.awaitDone(30) shouldBe true
+      subscriber.error.get shouldBe a[CequenceWSException]
+      subscriber.error.get.getMessage should include("No valid host name")
+      subscriber.error.get.getMessage should not include "s3cr3t-key"
+
+      engine.close()
+    }
+
+    "fail a refused connection with a described ConnectException - a site's recoverErrors on it still applies" in {
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val closedPort = io.cequence.wsclient.testkit.TestServers.closedPort()
+      val site = SiteBinding(s"http://localhost:$closedPort")
+
+      // buffered: still a ConnectException (as up to 1.2.0 and on the Play / pekko-http /
+      // zio-http engines), now with a message, the original as its cause
+      val refused = intercept[java.net.ConnectException](
+        Await.result(engine.execGETRich(site, "ping"), 30.seconds)
+      )
+      refused.getMessage should include("cannot connect")
+      refused.getMessage should not include "null"
+      refused.getCause shouldBe a[java.net.ConnectException]
+
+      val recovering = site.copy(recoverErrors = Some((_: String) => {
+        case _: java.net.ConnectException =>
+          SimpleRichResponse(None, StatusData(599, "connect-fallback"), Map.empty)
+      }))
+      Await.result(engine.execGETRich(recovering, "ping"), 30.seconds).status.message shouldBe
+        "connect-fallback"
+
+      // streamed: a CequenceWSException, the ConnectException as its cause
+      val subscriber = new LatchedSubscriber[JsValue]
+      engine.execJsonStreamPublisher(site, "events", "GET").subscribe(subscriber)
+      subscriber.awaitDone(30) shouldBe true
+      val streamFailure = subscriber.error.get
+      streamFailure shouldBe a[CequenceWSException]
+      streamFailure.getMessage should include("Cannot connect")
+      streamFailure.getMessage should not include "null"
+      streamFailure.getCause shouldBe a[java.net.ConnectException]
 
       engine.close()
     }
