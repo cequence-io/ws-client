@@ -20,6 +20,9 @@ these check every interleaving of a model, deadlock freedom and termination incl
 | `CallTimeout.tla` | a timeout in the run of an `AsyncCall`: the race between the child run, the timer and a cancel of the parent, the `LateScope`, the loser's late outcome | `CallFiber.startTimeout` / `Suspension` (ws-client-core, `stream/impl/CallRunner.scala`) |
 | `ZioTimeoutWait.tla` | lifetime of the timer and watcher during setup, interruption and cleanup | `ZioCallCompiler.awaitWithin` (ws-client-zio) |
 | `CallTraverse.tla` | `traverse` in the run of an `AsyncCall`: children at most `Parallelism` at once, the first failure cancels the others and waits for them, a cancel of the parent | `CallFiber.Traversal` (ws-client-core, `stream/impl/CallRunner.scala`) |
+| `CallPreflightHandover.tla` | `CallRunner`'s preflight hand-over (`RunPreflight` / `DiscardableCallRun`): cancel-vs-completion CAS, `ec` rejection, throwing mapper discard | `CallFiber` (ws-client-core, `stream/impl/CallRunner.scala`) |
+| `ZioHandOver.tla` | ZIO preflight hand-over (for ZIO, neutral, and Akka / Pekko `SourceLeaf`): uninterruptible acquisition, async abandon listener, exact `interruptedCause` `FiberRef` check | `ZioHandOver`, `ZioCallCompiler.runPreflightMap` (ws-client-zio) |
+| `JdkStreamCancel.tla` | JDK streaming cancellation on Java 11 and Java 16+, slow non-2xx `BoundedBodyReader` cancel, and `SerializedSubscription` (RS 2.7) | `JdkWSClientEngine.sendForStream`, `CancellablePublisherHandler`, `CancellableFuturePublisher` (ws-client-jdk) |
 
 ## Running
 
@@ -112,9 +115,10 @@ pull), the pull's completion (hands the stream over, or - cancelled - drops it) 
   request is sent at all
 - the config `PreflightHandoverWindow` checks `NoDisclaimedStream` and TLC finds the
   counterexample on purpose: a stream handed over in the instant its caller cancelled (a race's
-  loser, a timeout firing as the first chunk arrives) is dropped unrun, and nothing releases
-  it. That is the window the docs of `preflightCall` / `firstCompletedOf` name; closing it
-  needs releasable results at every discard site of both interpreters.
+  loser, a timeout firing as the first chunk arrives) is the caller's to release. Since 1.4.0
+  both interpreters release it when the call itself is cancelled (`CallPreflightHandover`,
+  `ZioHandOver`); what a completed call returned to a race or a `timeout` that drops it stays
+  open - the window the docs of `preflightCall` / `firstCompletedOf` name.
 
 Its pair among the model checks is `PreflightModelCheck` (the real class); the Lincheck
 scenario was first shown to fail on the code without the cancel of the dropped stream.
@@ -272,6 +276,15 @@ at its first counterexample, so its state count can vary with worker scheduling.
 | `BroadcastHubShutdown2` (slow) | 2 consumers, 1 `next()` call each, the upstream fails, `shutdown()` | holds | 2,863,378 |
 | `BroadcastHubCancel2` (slow) | 2 consumers, 1 `next()` call each, an outside `cancel()` of the first | holds | 2,244,829 |
 | `BroadcastHubBuffer` (slow) | 2 consumers, 2 buffered, 4 elements, 5 `next()` calls each (the ring wraps) | holds | 2,304,930 |
+| `CallPreflightHandover` | `CallRunner` preflight cancel-vs-completion + throwing mapper | holds | 64 |
+| `CallPreflightHandoverReject` | as above, `ec.execute` may reject | holds | 82 |
+| `ZioHandOver` | interruptible caller, unrelated `FiberRef[Cause]` set, throwing mapper | holds | 89 |
+| `ZioHandOverUninterruptible` | uninterruptible caller | holds | 54 |
+| `ZioHandOverMaskedNext` | interruptible caller whose next frame masks interruption (`restore(call).flatMap`, `intoPromise`) | holds | 89 |
+| `JdkStreamCancelJava11` | Java 11 (`sent.cancel` does not abort exchange), acceptable response | holds | 163 |
+| `JdkStreamCancelJava16` | Java 16+ (`sent.cancel` may abort or race head), acceptable response | holds | 171 |
+| `JdkStreamCancelErrorBody` | Java 16+, slow non-2xx error body (`BoundedBodyReader`) | holds | 180 |
+| `JdkStreamCancelJava11Error` | Java 11, non-2xx error body | holds | 276 |
 
 ## Mutants
 
@@ -321,6 +334,16 @@ A spec that passes says little unless it can fail: each mutant seeds one bug int
 | `BroadcastHubM6` | a cancelled consumer stays registered and holds the buffer back (config `Wide`) | deadlock |
 | `BroadcastHubM7` | `next()` does not pull for the room it made (config `Wide`) | deadlock |
 | `BroadcastHubM8` | the completion promise is never completed (config `Error`) | `CompletionSettles` |
+| `CallPreflightHandoverM1` | lost CAS on `Suspension.complete` drops preflighted stream without discarding | `NoLeak` |
+| `CallPreflightHandoverM2` | throwing mapper `f` does not discard the preflighted stream | `NoLeak` |
+| `CallPreflightHandoverM3` | `ec.execute` rejection omits `onRejected` discard (`Reject`) | `NoLeak` |
+| `ZioHandOverM1` | scans arbitrary user `FiberRef`s for interrupted `Cause`s | `NoFalseDiscard` |
+| `ZioHandOverM2` | omits pending-interrupt check / runs `f` outside `uninterruptibleMask` (1.3.x bug) | `NoLeak` |
+| `ZioHandOverM3` | `onInterrupt` only checks `run.result.value` synchronously without async abandon listener | `NoLeak` |
+| `ZioHandOverM4` | omits `.map(identity)` barrier after `uninterruptibleMask` (`ZioHandOverMaskedNext`, ZIO 2 `ignoreFlagsUpdate`) | `NoFalseDiscard` |
+| `JdkStreamCancelM1` | uses `BodyHandlers.ofPublisher()` directly without `CancellablePublisherHandler` (Java 11) | `NoConnectionLeak` |
+| `JdkStreamCancelM2` | `onEarlyCancel` omits cancelling `BoundedBodyReader` on slow error body | deadlock |
+| `JdkStreamCancelM3` | calls `httpSub.cancel()` directly bypassing `SerializedSubscription` (RS 2.7) | `SerializedHttpSub` |
 
 Two observations the mutants gave:
 

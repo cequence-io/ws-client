@@ -13,8 +13,8 @@ SSE frame parsing.
 | Layer | Checks | Run | Current scope |
 |---|---|---|---|
 | Small-scope (bounded-exhaustive) specs | the code against a list model written from the scaladoc alone, on EVERY input of a small scope | part of `sbt test` | framing: every string up to 5 bytes x every chunking x 4 frame limits x 5 delimiters (about 130,000 cases); operators: every pipeline of up to 2 operators over small sources, with a failure injected at every user function (38,740 pipelines on each of 4 backends); calls: every `AsyncCall` plan of up to 3 operators over 25 leaves (698,275 plans on each of 2 interpreters), and plan TREES - an operator's function returns plans of its own - with a cancellation at the first gate (895,400 plans of depth 3 plus 200,000 random deep ones, on both interpreters and a model of the run loop); the fs2 pull bridge: every scripted cursor of up to 4 steps under every way a run can end (one outstanding `next()`, one cancel) |
-| Model checks ([Lincheck](https://github.com/JetBrains/lincheck)) | the real classes under the interleavings of a scenario's threads: deadlocks, hangs, lost signals | `sbt modelCheck` (about 7 minutes) | 36 scenarios x 1000 interleavings: `TransformPublisher`, `CursorPublisher`, `SubscriberCursor`, `AsyncBroadcastHub`, `ZioCursor`, a run of an `AsyncCall`, the neutral preflight |
-| TLA+ specs (TLC) | the synchronization *designs*, every interleaving of a model, deadlock freedom and termination included | `formal/tla/check.sh --fetch` (about 10 minutes; 18 with `--slow`) | 9 specs (`ZioCursor`, the `CursorPublisher` drain loop, two chained `TransformPublisher`s, the preflight's hand-over, `SubscriberCursor`, `AsyncBroadcastHub`, and the two races of an `AsyncCall` run: a timeout and `traverse`, plus the ZIO timeout helper lifetime), 36 configurations of up to 4 million states, 41 mutants |
+| Model checks ([Lincheck](https://github.com/JetBrains/lincheck)) | the real classes under the interleavings of a scenario's threads: deadlocks, hangs, lost signals | `sbt modelCheck` (about 7 minutes) | 39 scenarios x 1000 interleavings: `TransformPublisher`, `CursorPublisher`, `SubscriberCursor`, `AsyncBroadcastHub`, `ZioCursor`, a run of an `AsyncCall`, the neutral and `CallRunner` preflight hand-overs |
+| TLA+ specs (TLC) | the synchronization *designs*, every interleaving of a model, deadlock freedom and termination included | `formal/tla/check.sh --fetch` (about 10 minutes; 18 with `--slow`) | 12 specs (`ZioCursor`, the `CursorPublisher` drain loop, two chained `TransformPublisher`s, the preflight's hand-over, `SubscriberCursor`, `AsyncBroadcastHub`, the two races of an `AsyncCall` run: a timeout and `traverse`, the ZIO timeout helper lifetime, plus `CallPreflightHandover`, `ZioHandOver` and `JdkStreamCancel`), 45 configurations of up to 4 million states, 51 mutants |
 | Lean proofs ([Lean 4](https://lean-lang.org)) | the code itself (query encoding, multipart parameters, SSE frames, both delimiter framers: EXTRACTED from the shipped Scala) against a spec written from the scaladoc / RFC, for EVERY input; a conformance check runs the shipped code and the Lean on the same random cases | `formal/lean/check.sh` (about 30 seconds), then `sbt leanConformance` (about a minute) | 54 theorems: both framers, `WireFormat.encodeQueryComponent` / `url`, `MultipartParams`, `JsonStreamFrames.parseFrame`; 20,000 conformance cases per piece by default (500,000 in the audit run) - and the run loop of `AsyncCall`, whose Lean model is extracted from the Scala source the tests run |
 
 ```mermaid
@@ -75,15 +75,20 @@ classes for TLA+ and Lincheck: it says what a layer is about, not what its tests
   that the outcome of a request that was sent is never lost.
 - *TLA+:* every spec holds for its configurations; the 1.1.5 design of `TransformPublisher`,
   kept as a configuration, deadlocks as expected; the preflight's hand-over holds, and TLC finds the
-  documented window (a stream handed over in the instant its caller cancelled stays open) on
-  purpose; each of the 41 mutants (one seeded bug per patch) is rejected. Since 1.3.0 the
+  documented window (a stream handed over in the instant its caller cancelled is the caller's
+  to release) on purpose; each of the 51 mutants (one seeded bug per patch) is rejected. Since 1.3.0 the
   designs of `SubscriberCursor` (the lock-free loop that serializes `request` / `cancel`),
   `AsyncBroadcastHub` (the buffer trimmed by the slowest consumer, the first terminal event,
   `shutdown()`, the refill pull) and the two races of an `AsyncCall` run - a timeout (the child
   run, the timer and a cancel race for one suspension, the loser's outcome reported once) and
   `traverse` - are specified and checked. The traversal model checks callback admission.
   `ZioTimeoutWait` checks that the timer and watcher have both ended when the wait returns.
-  `ZioTimeoutSetupSpec` interrupts the actual timeout at each of its three forks, for both overloads. Details, invariants and state counts:
+  `ZioTimeoutSetupSpec` interrupts the actual timeout at each of its three forks, for both overloads.
+  Since 1.4.0 `CallPreflightHandover` (`CallRunner`'s cancel-vs-completion, `ec`-rejection, and
+  throwing-mapper discard), `ZioHandOver` (uninterruptible acquisition, async abandon listener,
+  and exact `interruptedCause` `FiberRef` check without false discards from user `FiberRef`s),
+  and `JdkStreamCancel` (Java 11 and Java 16+ early cancel, slow error-body cancel, and RS 2.7
+  subscription serialization) are specified and checked. Details, invariants and state counts:
   [`formal/tla/README.md`](../formal/tla/README.md).
 - *Lean (since 1.3.0):* both framers compute the same function of the chunks, and against the
   scaladoc model they differ only at the two edges above - proved for every input, so those are

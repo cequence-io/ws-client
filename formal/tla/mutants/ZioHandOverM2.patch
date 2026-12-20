@@ -1,0 +1,13 @@
+--- a/ZioHandOver.tla
++++ b/ZioHandOver.tla
+@@ -102,9 +102,6 @@
+       callerReceived := TRUE;
+       fiberExited := TRUE;
+     else
+-      pending := zioInterrupt;
+-      if pending then
+-        resourceReleased := TRUE;
+-      end if;
++      pending := FALSE; \* (mutant) no interrupt check before region exit / operator outside mask (1.3.x bug)
+       masked := FALSE;
+       \* `.map(identity)` after `uninterruptibleMask` stops ZIO 2's `ignoreFlagsUpdate`

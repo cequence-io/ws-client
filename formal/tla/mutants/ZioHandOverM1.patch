@@ -1,0 +1,11 @@
+--- a/ZioHandOver.tla
++++ b/ZioHandOver.tla
+@@ -102,7 +102,7 @@
+       callerReceived := TRUE;
+       fiberExited := TRUE;
+     else
+-      pending := zioInterrupt;
++      pending := zioInterrupt \/ userRefInterrupt; \* (mutant) scans user FiberRefs (Bug #6)
+       if pending then
+         resourceReleased := TRUE;
+       end if;

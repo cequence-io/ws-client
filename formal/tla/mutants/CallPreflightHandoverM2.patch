@@ -1,0 +1,12 @@
+--- a/CallPreflightHandover.tla
++++ b/CallPreflightHandover.tla
+@@ -86,8 +86,7 @@
+           delivered := TRUE;
+           callDone := TRUE;
+         or
+-          \* f(stream) threw: PreflightMapFrame discards before RecoverFrame
+-          streamDiscarded := TRUE;
++          \* (mutant) f(stream) threw: plain MapFrame omits discard
+           callDone := TRUE;
+         end either;
+       else

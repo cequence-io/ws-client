@@ -1,0 +1,17 @@
+--- a/JdkStreamCancel.tla
++++ b/JdkStreamCancel.tla
+@@ -183,11 +183,11 @@
+     else
+       earlyCancelRan := TRUE;
+     end if;
+-D2b: \* onEarlyCancel step 1: handler.cancel()
++D2b: \* (mutant) calls httpSub.cancel() directly without SerializedSubscription (RS 2.7)
+     handlerCancelled := TRUE;
+     if handlerSubWrapped then
+-      subCancelPending := TRUE;
+-      subDemand := FALSE;
++      httpSubInCall := httpSubInCall + 1;
++      httpSubCancelled := TRUE;
+     end if;
+ D2c: \* onEarlyCancel step 2: sent.cancel(true)
+     if sentState = "Pending" then

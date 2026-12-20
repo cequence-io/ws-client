@@ -1,0 +1,14 @@
+--- a/CallPreflightHandover.tla
++++ b/CallPreflightHandover.tla
+@@ -55,10 +55,7 @@
+           resumeQueued := TRUE;
+           resumeSignal := IF preflightOutcome = "Stream" THEN "Ok" ELSE "Err";
+         or
+-          \* ec.execute rejected: onRejected() discards the stream
+-          if preflightOutcome = "Stream" then
+-            streamDiscarded := TRUE;
+-          end if;
++          \* (mutant) ec.execute rejected: omits onRejected() discard
+           callDone := TRUE;
+         end either;
+       else

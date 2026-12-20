@@ -29,6 +29,7 @@ END = "<!-- verification-stats:end -->"
 CORE = "ws-client-core/src/main/scala/io/cequence/wsclient/"
 AKKA = "ws-client-core-akka/src/main/scala/io/cequence/wsclient/"
 FS2 = "ws-client-fs2/src/main/scala/io/cequence/wsclient/"
+JDK = "ws-client-jdk/src/main/scala/io/cequence/wsclient/"
 ZIO = "ws-client-zio/src/main/scala/io/cequence/wsclient/"
 
 WIRE = CORE + "service/ws/WireFormat.scala"
@@ -128,6 +129,18 @@ ROWS = [
         [(ZIO + "stream/ZioCallCompiler.scala", r"def awaitWithin\[")],
         [],
         {"tla": "✔", "small": "✔"},
+    ),
+    (
+        "ZIO preflight hand-over: `ZioHandOver`",
+        [(ZIO + "stream/ZioHandOver.scala", None)],
+        [],
+        {"tla": "✔"},
+    ),
+    (
+        "JDK stream cancellation: `CancellableFuturePublisher`, `CancellablePublisherHandler`",
+        [(JDK + "service/ws/CancellableFuturePublisher.scala", None)],
+        [],
+        {"tla": "✔"},
     ),
     (
         "`AsyncCall` on ZIO, remaining compiler code: `ZioCallCompiler`",
@@ -249,7 +262,7 @@ def member(lines, scanned, pattern, where):
 
 def tracked():
     out = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True)
-    return out.splitlines()
+    return [f for f in out.splitlines() if (ROOT / f).exists()]
 
 
 def shipped(files):

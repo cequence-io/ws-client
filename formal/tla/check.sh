@@ -113,6 +113,25 @@ BroadcastHubM5         BroadcastHub     BroadcastHubWide       BroadcastHubM5   
 BroadcastHubM6         BroadcastHub     BroadcastHubWide       BroadcastHubM6       deadlock
 BroadcastHubM7         BroadcastHub     BroadcastHubWide       BroadcastHubM7       deadlock
 BroadcastHubM8         BroadcastHub     BroadcastHubError      BroadcastHubM8       invariant:CompletionSettles
+CallPreflightHandover        CallPreflightHandover CallPreflightHandover       -                      ok
+CallPreflightHandoverReject  CallPreflightHandover CallPreflightHandoverReject -                      ok
+CallPreflightHandoverM1      CallPreflightHandover CallPreflightHandover       CallPreflightHandoverM1 invariant:NoLeak
+CallPreflightHandoverM2      CallPreflightHandover CallPreflightHandover       CallPreflightHandoverM2 invariant:NoLeak
+CallPreflightHandoverM3      CallPreflightHandover CallPreflightHandoverReject CallPreflightHandoverM3 invariant:NoLeak
+ZioHandOver                  ZioHandOver      ZioHandOver                -               ok
+ZioHandOverUninterruptible   ZioHandOver      ZioHandOverUninterruptible -               ok
+ZioHandOverMaskedNext        ZioHandOver      ZioHandOverMaskedNext      -               ok
+ZioHandOverM1                ZioHandOver      ZioHandOver                ZioHandOverM1   invariant:NoFalseDiscard
+ZioHandOverM2                ZioHandOver      ZioHandOver                ZioHandOverM2   invariant:NoLeak
+ZioHandOverM3                ZioHandOver      ZioHandOver                ZioHandOverM3   invariant:NoLeak
+ZioHandOverM4                ZioHandOver      ZioHandOverMaskedNext      ZioHandOverM4   invariant:NoFalseDiscard
+JdkStreamCancelJava11        JdkStreamCancel  JdkStreamCancelJava11          -                 ok
+JdkStreamCancelJava16        JdkStreamCancel  JdkStreamCancelJava16          -                 ok
+JdkStreamCancelErrorBody     JdkStreamCancel  JdkStreamCancelErrorBody       -                 ok
+JdkStreamCancelJava11Error   JdkStreamCancel  JdkStreamCancelJava11ErrorBody -                 ok
+JdkStreamCancelM1            JdkStreamCancel  JdkStreamCancelJava11          JdkStreamCancelM1 invariant:NoConnectionLeak
+JdkStreamCancelM2            JdkStreamCancel  JdkStreamCancelErrorBody       JdkStreamCancelM2 deadlock
+JdkStreamCancelM3            JdkStreamCancel  JdkStreamCancelErrorBody       JdkStreamCancelM3 invariant:SerializedHttpSub
 "
 
 fetch=false

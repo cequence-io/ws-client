@@ -1,0 +1,15 @@
+--- a/JdkStreamCancel.tla
++++ b/JdkStreamCancel.tla
+@@ -193,10 +193,8 @@
+     if sentState = "Pending" then
+       sentState := "Cancelled";
+     end if;
+-D2d: \* onEarlyCancel step 3: activeErrorReader.cancel(true)
+-    if readerStarted then
+-      readerDone := TRUE;
+-    end if;
++D2d: \* (mutant) onEarlyCancel only called sent.cancel(true), never cancelling BoundedBodyReader (Bug #9)
++    skip;
+ DDone: skip;
+ end process;
+ 

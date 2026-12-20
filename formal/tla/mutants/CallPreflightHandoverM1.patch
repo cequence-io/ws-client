@@ -1,0 +1,15 @@
+--- a/CallPreflightHandover.tla
++++ b/CallPreflightHandover.tla
+@@ -66,10 +66,8 @@
+         resumeSignal := IF preflightOutcome = "Stream" THEN "Ok" ELSE "Err";
+       end if;
+     else
+-      \* lost the CAS to Cancelled: discard immediately
+-      if preflightOutcome = "Stream" then
+-        streamDiscarded := TRUE;
+-      end if;
++      \* (mutant) lost CAS to Cancelled: drop stream without discarding (Bug #7)
++      skip;
+     end if;
+ end process;
+ 

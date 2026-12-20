@@ -1,0 +1,11 @@
+--- a/ZioHandOver.tla
++++ b/ZioHandOver.tla
+@@ -109,7 +109,7 @@
+       masked := FALSE;
+       \* `.map(identity)` after `uninterruptibleMask` stops ZIO 2's `ignoreFlagsUpdate`
+       \* from eliding the interrupt check when the caller's next frame masks interruption
+-      if zioInterrupt /\ (~CallerMasksNext \/ TRUE) then
++      if zioInterrupt /\ ~CallerMasksNext then \* (mutant) omit `.map(identity)` barrier
+         fiberExited := TRUE;
+       else
+         callerReceived := TRUE;

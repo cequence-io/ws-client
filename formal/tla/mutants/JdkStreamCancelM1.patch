@@ -1,0 +1,17 @@
+--- a/JdkStreamCancel.tla
++++ b/JdkStreamCancel.tla
+@@ -183,12 +183,8 @@
+     else
+       earlyCancelRan := TRUE;
+     end if;
+-D2b: \* onEarlyCancel step 1: handler.cancel()
+-    handlerCancelled := TRUE;
+-    if handlerSubWrapped then
+-      subCancelPending := TRUE;
+-      subDemand := FALSE;
+-    end if;
++D2b: \* (mutant) BodyHandlers.ofPublisher() directly, no handler.cancel() (Bug #1 on Java 11)
++    skip;
+ D2c: \* onEarlyCancel step 2: sent.cancel(true)
+     if sentState = "Pending" then
+       sentState := "Cancelled";

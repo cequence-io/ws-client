@@ -730,9 +730,9 @@ What a pass does NOT say (the known gaps, most valuable first):
    (`Racing` / `ChildEnded` / `TimedOut`, the `LateScope`, a cancel before the suspension
    exists), the loser's late outcome and the traversal, with mutants. There is no Lean model of
    the concurrent parts (the sequential fragment and one cancel are proved), and the specs do
-   not model the cancellation of a child that is itself a stream or a nested timeout. A
-   preflight's stream that completes in the instant its call is cancelled is dropped unrun
-   (documented; no spec of that window yet).
+   not model the cancellation of a child that is itself a stream or a nested timeout. The
+   hand-over of a preflight's stream as its call is cancelled has specs of its own (since 1.4.0:
+   `CallPreflightHandover`, `ZioHandOver`).
 6. Not modelled or model-checked: the fs2 pull bridge is covered by its small-scope spec only
    (the bridge is sequential - at most one outstanding `next()` by construction - and its
    cancel is the neutral cursor's), the blocking cursor (reads on the pool vs cancel vs
