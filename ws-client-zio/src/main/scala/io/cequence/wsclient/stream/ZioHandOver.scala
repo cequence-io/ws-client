@@ -2,6 +2,8 @@ package io.cequence.wsclient.stream
 
 import zio._
 
+import java.util.concurrent.atomic.AtomicReference
+
 /**
  * Hands a value that holds a resource (a preflighted stream: its request) over to the calling
  * fiber - or discards it, if the fiber is interrupted first.
@@ -11,10 +13,12 @@ import zio._
  * the interruption - past every `onInterrupt` / `onExit` inside it (one around it only moves
  * the problem to its own region's end).
  *
- * So the region's last step, one `ZIO.succeed`, looks whether an interrupt is pending. The
- * fiber reads its messages between steps only, and goes from a `ZIO.succeed` through the end
- * of the region into the caller's continuation within one step: what is seen there is what the
- * end of the region applies.
+ * So the region's last step, one `ZIO.succeed`, looks whether an interrupt is pending on ZIO's
+ * own internal `interruptedCause` `FiberRef` (discovered once by a throwaway fiber interrupted
+ * with its own unique `FiberId`, so unrelated application `FiberRef`s holding a `Cause` can
+ * never cause a false discard). The fiber reads its messages between steps only, and goes from
+ * a `ZIO.succeed` through the end of the region into the caller's continuation within one
+ * step: what is seen there is what the end of the region applies.
  *
  * Not covered, as the value is the caller's by then: an interrupt after that step - also one
  * that arrives as the fiber ends with the value (see `AsyncStream.preflightCall`).
@@ -57,13 +61,14 @@ private[wsclient] object ZioHandOver {
         if (caller.isUninterruptible) acquired.map(_._1)
         else
           for {
+            causeRef <- resolveInterruptedCauseRef
             runtime <- ZIO.runtime[Any]
             fiber <- currentFiber
             outcome <- acquired
             // nothing may follow this step in the region but pure `map`s
             handedOver <- ZIO.succeed {
               val (result, discarded) = outcome
-              if (fiber.exists(interruptPending))
+              if (fiber.exists(interruptPending(_, causeRef)))
                 Unsafe.unsafe { implicit unsafe =>
                   runtime.unsafe.fork(discarded)
                 }
@@ -71,6 +76,12 @@ private[wsclient] object ZioHandOver {
             }
           } yield handedOver
       }
+        // ZIO 2's `FiberRuntime.ignoreFlagsUpdate` skips applying a pending interrupt at a
+        // region's exit when the caller's next stack frame disables interruption again (e.g.
+        // `ZIO.uninterruptibleMask(restore => restore(call).flatMap(...))` or
+        // `call.intoPromise(p)`). A pure `map` frame after the region guarantees ZIO exits the
+        // region and applies any pending interrupt before handing the value on.
+        .map(identity)
     }
 
   // ZIO has no public accessor of the running fiber but this one, behind its runtime flag
@@ -80,17 +91,65 @@ private[wsclient] object ZioHandOver {
       .withRuntimeFlags(RuntimeFlags.enable(RuntimeFlag.CurrentFiber))
       .map(_.collect { case fiber: Fiber.Runtime[_, _] => fiber })
 
-  // called by the fiber itself. ZIO keeps the pending interruption in a FiberRef of its own (a
-  // `Cause`, empty until then), which it does not publish: found by its value. An interrupted
-  // THREAD counts too, as ZIO turns it into an interruption at the same place
-  private def interruptPending(fiber: Fiber.Runtime[_, _]): Boolean =
-    Thread.currentThread().isInterrupted || {
+  // cached reference to ZIO's own singleton `FiberRef.interruptedCause`
+  private val cachedInterruptedCauseRef =
+    new AtomicReference[Option[FiberRef[Cause[Nothing]]]](None)
+
+  // discovers ZIO's internal `FiberRef.interruptedCause` once without reflection or
+  // `zio.internal` imports: interrupts a throwaway uninterruptible fiber with its own unique
+  // `FiberId`, forces an inbox drain (`ZIO.yieldNow`), and selects the unique `FiberRef` whose
+  // value contains that `FiberId` as an interruptor
+  private val resolveInterruptedCauseRef: UIO[Option[FiberRef[Cause[Nothing]]]] =
+    ZIO.suspendSucceed {
+      cachedInterruptedCauseRef.get() match {
+        case some @ Some(_) => ZIO.succeed(some)
+        case None =>
+          (for {
+            entered <- Promise.make[Nothing, Unit]
+            release <- Promise.make[Nothing, Unit]
+            captured <- Promise.make[Nothing, FiberRefs]
+            child <- ZIO
+              .uninterruptible(
+                entered.succeed(()) *>
+                  release.await *>
+                  ZIO.yieldNow *>
+                  ZIO.getFiberRefs.flatMap(captured.succeed)
+              )
+              .forkDaemon
+            _ <- entered.await
+            _ <- ZIO.succeed(
+              Unsafe.unsafe { implicit unsafe =>
+                child.unsafe.interrupt(Cause.interrupt(child.id))
+              }
+            )
+            _ <- release.succeed(())
+            refs <- captured.await
+            _ <- child.await
+            found = refs.fiberRefs.collectFirst {
+              case ref if refs.get(ref).exists {
+                    case cause: Cause[_] => cause.interruptors.contains(child.id)
+                    case _               => false
+                  } =>
+                ref.asInstanceOf[FiberRef[Cause[Nothing]]]
+            }
+          } yield {
+            if (found.isDefined) cachedInterruptedCauseRef.compareAndSet(None, found)
+            found
+          }).uninterruptible
+      }
+    }
+
+  // called by the fiber itself. Checks only ZIO's own `interruptedCause` FiberRef (never
+  // arbitrary user FiberRefs) and the thread interrupt flag, which ZIO turns into an
+  // interruption at the exact same boundary. Note: explicitly copying an interrupted fiber's
+  // `FiberRefs` onto an uninterrupted fiber via `ZIO.setFiberRefs` copies ZIO's own
+  // `interruptedCause` ref too, which is treated as a pending interrupt.
+  private def interruptPending(
+    fiber: Fiber.Runtime[_, _],
+    causeRef: Option[FiberRef[Cause[Nothing]]]
+  ): Boolean =
+    Thread.currentThread().isInterrupted || causeRef.exists { ref =>
       val refs = Unsafe.unsafe(implicit unsafe => fiber.unsafe.getFiberRefs())
-      refs.fiberRefs.exists(ref =>
-        refs.get(ref).exists {
-          case cause: Cause[_] => cause.isInterrupted
-          case _               => false
-        }
-      )
+      refs.get(ref).exists(_.isInterrupted)
     }
 }

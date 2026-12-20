@@ -150,8 +150,12 @@ private[wsclient] object SourceCompiler {
           .toMat(Sink.head)(Keep.both)
           .run()(materializer())
       val future = result.map { case (first, tail) =>
-        if (!decided.compareAndSet(false, true))
+        if (!decided.compareAndSet(false, true)) {
+          // cancel the materialized tail immediately rather than waiting for subscription timeout
+          try tail.runWith(Sink.cancelled)(materializer())
+          catch { case NonFatal(_) => () }
           throw new CancellationException("preflight cancelled")
+        }
         val used = new AtomicBoolean(false)
         // claimed when a run is materialized (not at its first demand): a run cancelled
         // before it pulled must still cancel the tail
@@ -168,7 +172,7 @@ private[wsclient] object SourceCompiler {
             )
             .mapMaterializedValue(_ => NotUsed)
 
-        AsyncStream.fromNative(new SourceLeaf[A](replay, materializer))
+        AsyncStream.fromNative(new SourceLeaf[A](replay, materializer, preflighted = true))
       }(Trampoline)
       val cancel = () =>
         if (decided.compareAndSet(false, true))

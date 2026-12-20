@@ -457,6 +457,63 @@ class CallStreamsSpec extends AnyWordSpec with Matchers with StreamTestSupport {
 
       Iterator.from(1).takeWhile(cancelledAt).size should be > 2
     }
+
+    "discard the preflighted stream on a concurrent cancel-vs-completion race or throwing mapper" in {
+      import io.cequence.wsclient.stream.impl.{Cursor, FromCursor, NeutralRunner}
+
+      (1 to 200).foreach { _ =>
+        val first = scala.concurrent.Promise[Option[Int]]()
+        val opened = new AtomicInteger(0)
+        val cursorCancelled = new AtomicInteger(0)
+        val stream = FromCursor[Int](
+          _ => {
+            opened.incrementAndGet()
+            new Cursor[Int] {
+              override def next(): scala.concurrent.Future[Option[Int]] = first.future
+              override def cancel(): Unit = {
+                cursorCancelled.incrementAndGet()
+                first.trySuccess(None)
+                ()
+              }
+            }
+          },
+          "race-test"
+        )
+        val run = stream.preflightCall.run()
+        val t1 = new Thread(() => { first.trySuccess(Some(1)); () })
+        val t2 = new Thread(() => run.cancel())
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+        Try(await(run.result)) match {
+          case scala.util.Success(s) =>
+            cursorCancelled.get shouldBe 0
+            NeutralRunner.discardPreflighted(s)
+          case scala.util.Failure(_) =>
+            if (opened.get > 0) cursorCancelled.get should be >= 1
+        }
+      }
+
+      // throwing mapper discards immediately
+      val mapCancelled = new AtomicInteger(0)
+      val mapStream = FromCursor[Int](
+        _ =>
+          new Cursor[Int] {
+            override def next(): scala.concurrent.Future[Option[Int]] =
+              scala.concurrent.Future.successful(Some(1))
+            override def cancel(): Unit = { mapCancelled.incrementAndGet(); () }
+          },
+        "throw-map-test"
+      )
+      val err = Try(
+        await(
+          mapStream
+            .preflightCallMap[Int](_ => throw new IllegalStateException("boom"))()
+            .toFuture
+        )
+      )
+      err.failed.get shouldBe a[IllegalStateException]
+      mapCancelled.get should be >= 1
+    }
   }
 }
 

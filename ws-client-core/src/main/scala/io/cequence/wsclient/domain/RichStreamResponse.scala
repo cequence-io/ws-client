@@ -1,6 +1,7 @@
 package io.cequence.wsclient.domain
 
 import io.cequence.wsclient.service.ws.EngineSupport
+import io.cequence.wsclient.stream.impl.NeutralRunner
 import io.cequence.wsclient.stream.{AsyncCall, AsyncStream, Bytes}
 
 import java.util.concurrent.atomic.AtomicReference
@@ -132,13 +133,13 @@ private[wsclient] object RichStreamResponses {
                 Some(preflighted.collect { case ResponseChunk(bytes) => bytes })
               )
             case Some(ResponseHead(code, headers, Some(errorBody))) =>
-              // the stream ended with its head: run it out, releasing what it held (not waited
-              // for - the response is complete)
-              preflighted.run(_ => ())
+              // the stream ended with its head: release what it held natively where possible
+              // (no neutral-EC hop for ZIO / Akka / Pekko leaves)
+              NeutralRunner.discardPreflighted(preflighted)(ec)
               SimpleRichStreamResponse(StatusData(code, errorBody), headers, None)
             case None =>
               // an engine that broke the contract: release the run, fail the call
-              preflighted.run(_ => ()).cancel()
+              NeutralRunner.discardPreflighted(preflighted)(ec)
               throw new CequenceWSException(s"$owner: a response stream without its head.")
           }
         }(recovery)

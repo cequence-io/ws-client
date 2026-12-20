@@ -1374,7 +1374,8 @@ Style" and Odersky's "Lean Scala".
   sends nothing (no abort for a server to see): a test of "interruption aborts the request"
   waits until the server has the request (the zio-http spec's `EndlessBody`), never a fixed
   sleep. Bridges (`CallDiagnostics.counted`, the same counter as
-  streams): a `Future` leaf on ZIO = 1, a foreign native leaf = 1 (a `FutureBackedCall` - Akka's preflight - 0 on the `Future` interpreter), own leaves 0 - pinned per
+  streams): a `Future` leaf on ZIO = 1, a foreign native leaf = 1, an Akka / Pekko preflight = 1
+  on ZIO and 0 on the `Future` interpreter, own leaves 0 - pinned per
   engine kind by `CallBridgesSpec` (verification: zio-http, and jdk for the `Future`-based
   ones) and the zio-http spec. The engine twins
   `execXRichCall` default to `AsyncCall.future(execXRich(...))`, so an engine (or a downstream
@@ -1400,20 +1401,29 @@ Style" and Odersky's "Lean Scala".
   fold as a call is the call leaf `RunStream` (visitor `runStream`, default a `Future` run of
   the neutral interpreter; `CallRunner` runs it as a cancellable suspension over
   `NeutralRunner.startFold`; ZIO runs the compiled ZIO stream with `runFoldZIO`). `zero` is
-  by-name: per run. `preflightCall` has three implementations, each cancellable before it
-  completed (the request is aborted): a native leaf's `NativePreflight.preflightCall` - ZIO's is
-  a `ZioCall` over `ZioBridges.preflightTask` (the same `preflightFiber` as the Future version
-  on a daemon fiber, awaited by the calling fiber; an interrupt interrupts that fiber - the
-  scope closes - and a run delivered in the same instant is released,
-  `PreflightedRun.abandon`; a fiber that ended without delivering fails the call), Akka /
-  Pekko's a `FutureBackedCall` (a `KillSwitches.single` before `prefixAndTail(1)`, a `decided`
-  CAS between result and cancel; 0 bridges on the `Future` interpreter) - and, for any other
-  stream, the call leaf `RunPreflight` (`NeutralRunner.startPreflight`: a cancel before its
-  queued body ran sends no request; a cancel racing the first element cancels the cursor).
-  Once a preflight completed the stream is its consumer's: a call cancelled at that very
-  instant (a `firstCompletedOf` loser, a `timeout`) drops the value and the held request stays
-  open - nothing cancels a value nobody received (documented; a fix needs releasable results at
-  every discard site of both interpreters). `fromCall` starts with the first demand on Akka /
+  by-name: per run. `preflightCall` is cancellable before it completed (the
+  request is aborted) and has two implementations. A ZIO leaf's is a `ZioCall` over
+  `ZioBridges.preflightTask` (the same `preflightFiber` as the Future version on a daemon
+  fiber, awaited by the calling fiber; an interrupt interrupts that fiber - the scope closes -
+  and a run delivered in the same instant is released, `PreflightedRun.abandon`; a fiber that
+  ended without delivering fails the call). Any other stream's is the call leaf `RunPreflight`:
+  `NeutralRunner.startPreflightFor` starts an Akka / Pekko leaf's own preflight
+  (`FuturePreflight`, `SourceCompiler.startPreflight`: a `KillSwitches.single` before
+  `prefixAndTail(1)`, a `decided` CAS between result and cancel) or the neutral one
+  (`startPreflight`: a cancel before its queued body ran sends no request; a cancel racing the
+  first element cancels the cursor).
+  The hand-over loses no stream (since 1.4.0): one that arrives as its call is cancelled is
+  released with `NeutralRunner.discardPreflighted`. `CallRunner` does it where the cancel had
+  claimed the suspension, where `ec` rejects the continuation and where `f` throws
+  (`PreflightMapFrame`). On ZIO `ZioHandOver` does: the last step of its uninterruptible region
+  is ONE `ZIO.succeed` that looks for a pending interrupt. Keep the `.map(identity)` after that
+  region: without it ZIO skips the interrupt at the region's end if the caller's next frame is
+  uninterruptible again (`restore(call)` in an `uninterruptibleMask`, `intoPromise`), and the
+  caller gets a stream that was released (`ZioHandOverSpec` interrupts at every step). `f` and
+  the recovery are part of the hand-over (`preflightCallMap`): an operator after it is a step of
+  its own, where an interrupt drops the value. What a COMPLETED call returned is not released: a
+  `firstCompletedOf` loser that completed together with the winner, a call that completed as its
+  `timeout` fired (`onLate` gets that one). `fromCall` starts with the first demand on Akka /
   Pekko, fs2 and ZIO, and as the neutral run opens, just before its first pull.
   The fiber's pulls use `ZIO.interruptible`, not `restore`: a fiber forked inside an
   uninterruptible region INHERITS it (the first version hung on `fiber.interrupt`). The

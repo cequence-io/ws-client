@@ -1,7 +1,7 @@
 package io.cequence.wsclient.stream.impl
 
 import io.cequence.wsclient.concurrent.{AsyncCancellable, AsyncScheduler}
-import io.cequence.wsclient.stream.{AsyncCall, CallRun, Termination}
+import io.cequence.wsclient.stream.{AsyncCall, AsyncStream, CallRun, Termination}
 
 import java.util.ArrayDeque
 import java.util.concurrent.CancellationException
@@ -136,7 +136,10 @@ private[wsclient] final class CallFiber(
       if (suspension != null) suspension.cancel()
     }
 
-  private def resume(signal: Signal): Unit =
+  private def resume(
+    signal: Signal,
+    onRejected: () => Unit = NoOp
+  ): Unit =
     try
       ec.execute(new Runnable {
         // the run's bridge counter is the thread's while the loop runs: a thunk, a user
@@ -146,7 +149,9 @@ private[wsclient] final class CallFiber(
       })
     catch {
       // the run's ec rejects (e.g. shut down): nothing can run user code any more
-      case NonFatal(e) => promise.tryFailure(e)
+      case NonFatal(e) =>
+        ignoreFailure(onRejected())
+        promise.tryFailure(e)
     }
 
   private def loop(initial: Signal): Unit = {
@@ -223,8 +228,20 @@ private[wsclient] final class CallFiber(
             }
           )
           try
-            run.result
-              .onComplete(outcome => suspension.complete(signalOf(outcome)))(Trampoline)
+            run.result.onComplete { outcome =>
+              val discard: () => Unit = () =>
+                outcome match {
+                  case Success(value) =>
+                    run match {
+                      case discardable: DiscardableCallRun[_] =>
+                        ignoreFailure(discardable.discard(value))
+                      case _ => ()
+                    }
+                  case Failure(_) => ()
+                }
+              if (!suspension.tryComplete(signalOf(outcome), discard))
+                discard()
+            }(Trampoline)
           catch {
             // A third-party run can throw while exposing its Future. Release it and unwind
             // the suspended call so the failure and its termination hooks reach the caller.
@@ -261,11 +278,17 @@ private[wsclient] final class CallFiber(
 
     case RunPreflight(stream, f, recovery) =>
       // `f` and the recovery on `ec`, as the operators' frames: no cancel is looked at between
-      // the preflighted stream, `f` and the next operator
+      // the preflighted stream, `f` and the next operator; if `f` throws or the completion
+      // loses a cancel race, the preflighted stream is discarded immediately
       frames.push(new RecoverFrame(e => recovery.applyOrElse(e, FailedCall(_: Throwable))))
-      frames.push(new MapFrame(f.asInstanceOf[Any => Any]))
-      // the neutral preflight, cancelled with this run: the request is aborted
-      Try(NeutralRunner.startPreflight(stream, StreamRuntime.context(ec, bridges))) match {
+      frames.push(
+        new PreflightMapFrame(
+          f.asInstanceOf[Any => Any],
+          value => NeutralRunner.discardPreflighted(value.asInstanceOf[AsyncStream[_]])(ec)
+        )
+      )
+      // native Akka / Pekko or neutral preflight, cancelled with this run: the request is aborted
+      Try(NeutralRunner.startPreflightFor(stream, StreamRuntime.context(ec, bridges))) match {
         case Failure(e) => new Err(e)
         case Success(run) =>
           val suspension = suspend(
@@ -275,7 +298,16 @@ private[wsclient] final class CallFiber(
               Nil
             }
           )
-          run.result.onComplete(outcome => suspension.complete(signalOf(outcome)))(Trampoline)
+          run.result.onComplete { outcome =>
+            val discard: () => Unit = () =>
+              outcome match {
+                case Success(preflighted) =>
+                  ignoreFailure(NeutralRunner.discardPreflighted(preflighted)(ec))
+                case Failure(_) => ()
+              }
+            if (!suspension.tryComplete(signalOf(outcome), discard))
+              discard()
+          }(Trampoline)
           checkCancelled(suspension)
           null
       }
@@ -351,7 +383,14 @@ private[wsclient] final class CallFiber(
     case null =>
       promise.trySuccess(value)
       null
-    case frame: MapFrame       => attempt(new Ok(frame.f(value)))
+    case frame: MapFrame => attempt(new Ok(frame.f(value)))
+    case frame: PreflightMapFrame =>
+      try new Ok(frame.f(value))
+      catch {
+        case NonFatal(e) =>
+          ignoreFailure(frame.discard(value))
+          new Err(e)
+      }
     case frame: FlatMapFrame   => attempt(new Eval(frame.f(value)))
     case _: RecoverFrame       => new Ok(value)
     case frame: TransformFrame => attempt(new Eval(frame.f(Success(value))))
@@ -362,9 +401,9 @@ private[wsclient] final class CallFiber(
     case null =>
       promise.tryFailure(error)
       null
-    case _: MapFrame | _: FlatMapFrame => new Err(error)
-    case frame: RecoverFrame           => attempt(new Eval(frame.onFailure(error)))
-    case frame: TransformFrame         => attempt(new Eval(frame.f(Failure(error))))
+    case _: MapFrame | _: PreflightMapFrame | _: FlatMapFrame => new Err(error)
+    case frame: RecoverFrame   => attempt(new Eval(frame.onFailure(error)))
+    case frame: TransformFrame => attempt(new Eval(frame.f(Failure(error))))
     case frame: GuaranteeFrame =>
       runHook(frame.f, Termination.Failed(error), new Err(error))
   }
@@ -375,7 +414,9 @@ private[wsclient] final class CallFiber(
       promise.tryFailure(new RunCancelled)
       null
     case frame: GuaranteeFrame => runHook(frame.f, Termination.Cancelled, Stop)
-    case _: MapFrame | _: FlatMapFrame | _: RecoverFrame | _: TransformFrame => Stop
+    case _: MapFrame | _: PreflightMapFrame | _: FlatMapFrame | _: RecoverFrame |
+        _: TransformFrame =>
+      Stop
   }
 
   // a hook's call runs as a child run nobody cancels (and outside the late scopes); `after`
@@ -515,8 +556,19 @@ private[wsclient] final class CallFiber(
 
     private val state = new AtomicInteger(Open)
 
-    def complete(signal: Signal): Unit =
-      if (state.compareAndSet(Open, Completed)) resume(signal)
+    def complete(signal: Signal): Unit = {
+      tryComplete(signal, NoOp)
+      ()
+    }
+
+    def tryComplete(
+      signal: Signal,
+      onRejected: () => Unit = NoOp
+    ): Boolean =
+      if (state.compareAndSet(Open, Completed)) {
+        resume(signal, onRejected)
+        true
+      } else false
 
     def cancel(): Unit =
       if (kind != Uncancellable && state.compareAndSet(Open, Cancelled)) {
@@ -644,6 +696,10 @@ private[wsclient] object CallFiber {
   // the continuation stack's frames
   sealed abstract class Frame
   final class MapFrame(val f: Any => Any) extends Frame
+  final class PreflightMapFrame(
+    val f: Any => Any,
+    val discard: Any => Unit
+  ) extends Frame
   final class FlatMapFrame(val f: Any => AsyncCall[Any]) extends Frame
   final class RecoverFrame(val onFailure: Throwable => AsyncCall[Any]) extends Frame
   final class TransformFrame(val f: Try[Any] => AsyncCall[Any]) extends Frame
@@ -664,6 +720,7 @@ private[wsclient] object CallFiber {
   val TimedOut = 2
 
   val NothingToCancel: () => List[CallFiber] = () => Nil
+  val NoOp: () => Unit = () => ()
 
   /** How a cancelled run of this interpreter ends (told apart from a call's own failure). */
   final class RunCancelled extends CancellationException("The AsyncCall run was cancelled")

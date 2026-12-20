@@ -1,6 +1,6 @@
 package io.cequence.wsclient.stream.impl
 
-import io.cequence.wsclient.stream.{AsyncCall, AsyncStream}
+import io.cequence.wsclient.stream.{AsyncCall, AsyncStream, CallRun}
 
 import scala.concurrent.Future
 
@@ -42,6 +42,42 @@ private[wsclient] trait NativePreflight {
     recovery: PartialFunction[Throwable, AsyncCall[B]]
   ): AsyncCall[B] =
     preflightCall(stream).map(f).recoverWith(recovery)
+
+  /**
+   * Releases this leaf directly if it represents a preflighted stream nobody will consume
+   * (avoiding a neutral bridge round-trip). Returns `true` if handled, `false` to fall back to
+   * running and cancelling the stream.
+   */
+  def discardPreflighted(): Boolean = false
+}
+
+/**
+ * A [[NativePreflight]] whose preflight runs as a cancellable `Future` (Akka / Pekko):
+ * `RunPreflight` drives it through the active call interpreter (`CallRunner` with no bridge,
+ * `ZioCallCompiler` inside `ZioHandOver` with one bridge), giving both `preflightCall` and
+ * `preflightCallMap` leak-free cancel-vs-completion hand-over on every interpreter.
+ */
+private[wsclient] trait FuturePreflight extends NativePreflight {
+  def startPreflight[A](stream: AsyncStream[A]): NeutralRunner.PreflightRun[A]
+
+  override def preflightCall[A](stream: AsyncStream[A]): AsyncCall[AsyncStream[A]] =
+    preflightCallMap[A, AsyncStream[A]](stream, identity, PartialFunction.empty)
+
+  override def preflightCallMap[A, B](
+    stream: AsyncStream[A],
+    f: AsyncStream[A] => B,
+    recovery: PartialFunction[Throwable, AsyncCall[B]]
+  ): AsyncCall[B] =
+    RunPreflight(stream, f, recovery)
+}
+
+/**
+ * A [[CallRun]] whose result holds a releasable resource (e.g. a preflighted stream): if
+ * `result` completes after the enclosing call already lost a cancel race and will drop the
+ * value, the interpreter calls `discard(value)` to release it.
+ */
+private[wsclient] trait DiscardableCallRun[+A] extends CallRun[A] {
+  def discard(value: Any): Unit
 }
 
 private[wsclient] object NativePreflight {

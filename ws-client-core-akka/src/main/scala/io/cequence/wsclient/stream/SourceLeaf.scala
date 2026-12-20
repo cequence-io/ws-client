@@ -2,11 +2,12 @@ package io.cequence.wsclient.stream
 
 import akka.NotUsed
 import akka.stream.Materializer
-import akka.stream.scaladsl.{JavaFlowSupport, Source}
-import io.cequence.wsclient.stream.impl.{FutureBackedCall, NativePreflight}
+import akka.stream.scaladsl.{JavaFlowSupport, Sink, Source}
+import io.cequence.wsclient.stream.impl.{FuturePreflight, NeutralRunner}
 
 import java.util.concurrent.{Flow => JFlow}
 import scala.concurrent.Future
+import scala.util.control.NonFatal
 
 /**
  * An Akka `Source` kept native inside an [[AsyncStream]] (see `SourceInterop.toAsyncStream`):
@@ -16,9 +17,16 @@ import scala.concurrent.Future
  */
 private[wsclient] final class SourceLeaf[A] private[wsclient] (
   val source: Source[A, NotUsed],
-  fallbackMaterializer: () => Materializer
+  fallbackMaterializer: () => Materializer,
+  preflighted: Boolean
 ) extends NativeStream[A]
-    with NativePreflight {
+    with FuturePreflight {
+
+  private[wsclient] def this(
+    source: Source[A, NotUsed],
+    fallbackMaterializer: () => Materializer
+  ) =
+    this(source, fallbackMaterializer, preflighted = false)
 
   override def openPublisher(): JFlow.Publisher[_ <: A] =
     source.runWith(JavaFlowSupport.Sink.asPublisher[A](fanout = false))(fallbackMaterializer())
@@ -27,18 +35,22 @@ private[wsclient] final class SourceLeaf[A] private[wsclient] (
     SourceCompiler.preflight(stream, fallbackMaterializer)
 
   // cancelled before it completed, the run is aborted - the request too - and nothing is held
-  override def preflightCall[B](stream: AsyncStream[B]): AsyncCall[AsyncStream[B]] =
-    AsyncCall.fromNative(new NativeCall[AsyncStream[B]] with FutureBackedCall {
-      override def start(): CallRun[AsyncStream[B]] = {
-        val (future, cancelPreflight) =
-          SourceCompiler.startPreflight(stream, fallbackMaterializer)
-        new CallRun[AsyncStream[B]] {
-          override def result: Future[AsyncStream[B]] = future
-          override def cancel(): Unit = cancelPreflight()
-        }
-      }
-      override def backend: String = SourceLeaf.Backend
-    })
+  override def startPreflight[B](stream: AsyncStream[B]): NeutralRunner.PreflightRun[B] = {
+    val (future, cancelPreflight) =
+      SourceCompiler.startPreflight(stream, fallbackMaterializer)
+    new NeutralRunner.PreflightRun[B] {
+      override def result: Future[AsyncStream[B]] = future
+      override def cancel(): Unit = cancelPreflight()
+    }
+  }
+
+  override def discardPreflighted(): Boolean =
+    if (!preflighted) false
+    else {
+      try source.runWith(Sink.cancelled)(fallbackMaterializer())
+      catch { case NonFatal(_) => () }
+      true
+    }
 
   override def backend: String = SourceLeaf.Backend
 }

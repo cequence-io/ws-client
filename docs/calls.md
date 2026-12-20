@@ -151,10 +151,12 @@ Since 1.3.0 the two meet without a bridge on ZIO:
   request on every engine: a native ZIO stream (the `zio-http` engine's) and a native Akka /
   Pekko stream (Play, pekko-http) are preflighted by their own backend, any other stream by the
   neutral interpreter (the `RunPreflight` node), each cancelled with the call. Once the call
-  completed, the stream it returned is its consumer's - to run or to cancel. A call that
-  completes at the very instant it is cancelled (the loser of a race, a timeout firing as the
-  first chunk arrives) may have its stream discarded unrun, and a discarded stream holds its
-  request open: do not race or time out a call that yields a stream where that matters.
+  completed, the stream it returned is its consumer's - to run or to cancel. Cancelling a
+  `preflightCall` (on ZIO or on the `Future` interpreter) in the instant the first chunk
+  arrives discards the stream unless the caller received it; an enclosing `timeout` still
+  needs `onLate` to discard a stream delivered just as the limit passes, and a lost contender
+  in `firstCompletedOf` may still be discarded with its value, so do not race a call that
+  yields a stream without handling late outcomes.
 
 The service downloads have call twins: `execGETBytesCall`, `execPOSTBytesCall`,
 `execGETStreamCall`, `execPOSTStreamCall` (and the protected `execBytesDownloadCall` /

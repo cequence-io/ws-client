@@ -53,16 +53,40 @@ private[wsclient] final class ZioLeaf[A] private[wsclient] (
     recovery: PartialFunction[Throwable, AsyncCall[C]]
   ): AsyncCall[C] = {
     val compiler = new ZioCallCompiler(BridgeCounter.current())
+    val zstream = ZioCompiler.toZStream(whole)
+    val rec: Cause[Throwable] => Task[C] = compiler.recovered(recovery)(_)
     AsyncCall.fromNative(
-      new ZioCall(
-        ZioBridges.preflightTask(ZioCompiler.toZStream(whole), runtime)(
-          f,
-          compiler.recovered(recovery)
-        ),
-        runtime
+      new ZioCall[C](
+        ZioBridges.preflightTask(zstream, runtime)(f, rec),
+        runtime,
+        Some { () =>
+          val created = new AtomicReference[ZioBridges.PreflightedRun[B]]()
+          val task = ZioBridges.preflightTaskWithHandle(zstream, runtime, created)(f, rec)
+          val future = Unsafe.unsafe(implicit unsafe => runtime.unsafe.runToFuture(task))
+          new DiscardableCallRun[C] {
+            override def result: Future[C] = future
+            override def cancel(): Unit = {
+              future.cancel()
+              ()
+            }
+            override def discard(value: Any): Unit = {
+              val run = created.getAndSet(null)
+              if (run != null)
+                Unsafe.unsafe(implicit unsafe => runtime.unsafe.fork(run.abandon))
+            }
+          }
+        }
       )
     )
   }
+
+  override def discardPreflighted(): Boolean =
+    preflighted match {
+      case Some(run) =>
+        Unsafe.unsafe(implicit unsafe => runtime.unsafe.fork(run.abandon))
+        true
+      case None => false
+    }
 }
 
 /** A ZIO pipeline kept native inside an [[AsyncPipe]]. */
@@ -315,6 +339,16 @@ private[wsclient] object ZioBridges {
     f: AsyncStream[A] => B,
     recover: Cause[Throwable] => Task[B]
   ): Task[B] =
+    preflightTaskWithHandle(stream, runtime, null)(f, recover)
+
+  private[stream] def preflightTaskWithHandle[A, B](
+    stream: ZStream[Any, Throwable, A],
+    runtime: Runtime[Any],
+    created: AtomicReference[PreflightedRun[A]]
+  )(
+    f: AsyncStream[A] => B,
+    recover: Cause[Throwable] => Task[B]
+  ): Task[B] =
     ZioHandOver[PreflightedRun[A], B] { restore =>
       for {
         handoff <- Promise.make[Throwable, PreflightedRun[A]]
@@ -336,7 +370,10 @@ private[wsclient] object ZioBridges {
             case None            => ZIO.unit
           }
         )
-      } yield run
+      } yield {
+        if (created != null) created.set(run)
+        run
+      }
     }(
       run => f(AsyncStream.fromNative(new ZioLeaf(run.native, runtime, Some(run)))),
       recover

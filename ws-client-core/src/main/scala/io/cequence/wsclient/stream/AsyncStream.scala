@@ -349,12 +349,11 @@ abstract class AsyncStream[+A] private[wsclient] () {
    * any other stream is the neutral `preflight`, cancelled with the call.
    *
    * Ownership: once the call completed, the stream it returned belongs to its consumer, which
-   * must run or cancel it (as with `preflight`). A call that completes at the very instant it
-   * is cancelled - as the loser of `AsyncCall.firstCompletedOf` or of a `timeout`, or because
-   * its caller was cancelled - may have its stream discarded unrun, and a discarded stream
-   * holds its request open (nothing cancels a value nobody received). The window is the
-   * instant between the first element and the cancel; do not race or time out a call that
-   * yields a stream where that matters, but the request that delivers its head (`execXRich`).
+   * must run or cancel it (as with `preflight`). A stream that arrives in the instant the call
+   * is cancelled or interrupted is released, on ZIO and on the `Future` interpreter (since
+   * 1.4.0). What a completed call returned is not: a loser of `AsyncCall.firstCompletedOf`
+   * that completed together with the winner drops its stream, and so does a call that
+   * completed as its `timeout` fired - give that `timeout` an `onLate` that discards it.
    */
   def preflightCall: AsyncCall[AsyncStream[A]] =
     preflightCallMap[AsyncStream[A]](identity)()

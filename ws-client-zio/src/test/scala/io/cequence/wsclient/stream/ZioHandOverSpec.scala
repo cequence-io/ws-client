@@ -72,10 +72,11 @@ class ZioHandOverSpec extends AnyWordSpec with Matchers with ZioTestSupport {
       }
   }
 
-  // one run of `call`, interrupted at step `at`; whether the fiber got that far, and the stream
-  // if the caller's next step got it
-  private def interruptedAt[T](
+  // one run of `call` wrapped in `shape`, interrupted at step `at`
+  private def interruptedAtShape[T](
     at: Int,
+    wrap: ZIO[Any, Throwable, T] => ZIO[Any, Throwable, Option[T]]
+  )(
     call: ZIO[Any, Throwable, T]
   ): (Boolean, Option[T]) = {
     val supervisor = new InterruptAt(at)
@@ -83,8 +84,7 @@ class ZioHandOverSpec extends AnyWordSpec with Matchers with ZioTestSupport {
     val caller =
       ZIO.fiberId.flatMap { id =>
         supervisor.target.set(id)
-        // a `map` runs in the step that delivers the value: what it does not see was dropped
-        call.map(received.set)
+        wrap(call).map(_.foreach(received.set))
       }
     unsafeRun(
       caller
@@ -94,6 +94,69 @@ class ZioHandOverSpec extends AnyWordSpec with Matchers with ZioTestSupport {
         .flatMap(_.await)
     )
     (supervisor.fired.get, Option(received.get))
+  }
+
+  // one run of `call`, interrupted at step `at`; whether the fiber got that far, and the stream
+  // if the caller's next step got it
+  private def interruptedAt[T](
+    at: Int,
+    call: ZIO[Any, Throwable, T]
+  ): (Boolean, Option[T]) =
+    // a `map` runs in the step that delivers the value: what it does not see was dropped
+    interruptedAtShape[T](at, _.map(Some(_)))(call)
+
+  // `ZIO.uninterruptibleMask(restore => restore(call).flatMap(...))` shape:
+  // the frame after `call` re-disables interruption, and the consumer is the `flatMap`
+  // inside the outer mask (so record delivery right there)
+  private def interruptedAtUninterruptibleRestore[T](
+    at: Int,
+    call: ZIO[Any, Throwable, T]
+  ): (Boolean, Option[T]) = {
+    val supervisor = new InterruptAt(at)
+    val received = new AtomicReference[T]()
+    val caller =
+      ZIO.fiberId.flatMap { id =>
+        supervisor.target.set(id)
+        ZIO.uninterruptibleMask(restore =>
+          restore(call).flatMap(v => ZIO.succeed(received.set(v)))
+        )
+      }
+    unsafeRun(
+      caller
+        .withRuntimeFlags(RuntimeFlags.enable(RuntimeFlag.OpSupervision))
+        .supervised(supervisor)
+        .fork
+        .flatMap(_.await)
+    )
+    (supervisor.fired.get, Option(received.get))
+  }
+
+  // `call.intoPromise(p)` shape: ZIO's own uninterruptible hand-over into a Promise
+  private def interruptedAtIntoPromise[T](
+    at: Int,
+    call: ZIO[Any, Throwable, T]
+  ): (Boolean, Option[T]) = {
+    val supervisor = new InterruptAt(at)
+    val promise = unsafeRun(zio.Promise.make[Throwable, T])
+    val caller =
+      ZIO.fiberId.flatMap { id =>
+        supervisor.target.set(id)
+        call.intoPromise(promise)
+      }
+    unsafeRun(
+      caller
+        .withRuntimeFlags(RuntimeFlags.enable(RuntimeFlag.OpSupervision))
+        .supervised(supervisor)
+        .fork
+        .flatMap(_.await)
+    )
+    val delivered = unsafeRun(promise.poll).flatMap { completed =>
+      unsafeRun(completed.exit) match {
+        case zio.Exit.Success(v) => Some(v)
+        case _                   => None
+      }
+    }
+    (supervisor.fired.get, delivered)
   }
 
   // every step in turn, until a run ends before its step; several rounds, as the first element
@@ -162,6 +225,123 @@ class ZioHandOverSpec extends AnyWordSpec with Matchers with ZioTestSupport {
       fired
     }
 
+    "never deliver a closed native stream under uninterruptibleMask(restore => restore(call).flatMap(...))" in atEveryStep {
+      at =>
+        val opened = new AtomicInteger(0)
+        val released = new AtomicInteger(0)
+        val stream = ZStream
+          .acquireReleaseWith(ZIO.succeed(opened.incrementAndGet()))(_ =>
+            ZIO.succeed(released.incrementAndGet())
+          )
+          .flatMap(_ => ZStream(1, 2))
+          .toAsyncStream
+
+        val (fired, received) =
+          interruptedAtUninterruptibleRestore(at, stream.preflightCall.toZIO)
+        received.foreach { handedOver =>
+          withClue(s"delivered at step $at, so not released:") {
+            released.get shouldBe 0
+          }
+          unsafeRun(handedOver.toZStream.runCollect).toList shouldBe List(1, 2)
+        }
+        withClue(s"interrupted at step $at (delivered: ${received.isDefined}):") {
+          eventually(released.get shouldBe opened.get)
+        }
+        fired
+    }
+
+    "never deliver a closed non-ZIO stream under uninterruptibleMask(restore => restore(call).flatMap(...))" in atEveryStep {
+      at =>
+        val opened = new AtomicInteger(0)
+        val cancelled = new AtomicInteger(0)
+        val publisher = new Flow.Publisher[Int] {
+          override def subscribe(subscriber: Flow.Subscriber[_ >: Int]): Unit = {
+            opened.incrementAndGet()
+            val sent = new AtomicBoolean(false)
+            subscriber.onSubscribe(new Flow.Subscription {
+              override def request(n: Long): Unit =
+                if (sent.compareAndSet(false, true)) subscriber.onNext(1)
+              override def cancel(): Unit = {
+                cancelled.incrementAndGet()
+                ()
+              }
+            })
+          }
+        }
+
+        val (fired, received) = interruptedAtUninterruptibleRestore(
+          at,
+          AsyncStream.fromPublisher(() => publisher).preflightCall.toZIO
+        )
+        received.foreach { handedOver =>
+          withClue(s"delivered at step $at, so not cancelled:") {
+            cancelled.get shouldBe 0
+          }
+          unsafeRun(handedOver.toZStream.take(1).runCollect).toList shouldBe List(1)
+        }
+        withClue(s"interrupted at step $at (delivered: ${received.isDefined}):") {
+          eventually((cancelled.get > 0) shouldBe (opened.get > 0))
+        }
+        fired
+    }
+
+    "never deliver a closed native stream under call.intoPromise(p)" in atEveryStep { at =>
+      val opened = new AtomicInteger(0)
+      val released = new AtomicInteger(0)
+      val stream = ZStream
+        .acquireReleaseWith(ZIO.succeed(opened.incrementAndGet()))(_ =>
+          ZIO.succeed(released.incrementAndGet())
+        )
+        .flatMap(_ => ZStream(1, 2))
+        .toAsyncStream
+
+      val (fired, received) = interruptedAtIntoPromise(at, stream.preflightCall.toZIO)
+      received.foreach { handedOver =>
+        withClue(s"delivered at step $at, so not released:") {
+          released.get shouldBe 0
+        }
+        unsafeRun(handedOver.toZStream.runCollect).toList shouldBe List(1, 2)
+      }
+      withClue(s"interrupted at step $at (delivered: ${received.isDefined}):") {
+        eventually(released.get shouldBe opened.get)
+      }
+      fired
+    }
+
+    "never deliver a closed non-ZIO stream under call.intoPromise(p)" in atEveryStep { at =>
+      val opened = new AtomicInteger(0)
+      val cancelled = new AtomicInteger(0)
+      val publisher = new Flow.Publisher[Int] {
+        override def subscribe(subscriber: Flow.Subscriber[_ >: Int]): Unit = {
+          opened.incrementAndGet()
+          val sent = new AtomicBoolean(false)
+          subscriber.onSubscribe(new Flow.Subscription {
+            override def request(n: Long): Unit =
+              if (sent.compareAndSet(false, true)) subscriber.onNext(1)
+            override def cancel(): Unit = {
+              cancelled.incrementAndGet()
+              ()
+            }
+          })
+        }
+      }
+
+      val (fired, received) = interruptedAtIntoPromise(
+        at,
+        AsyncStream.fromPublisher(() => publisher).preflightCall.toZIO
+      )
+      received.foreach { handedOver =>
+        withClue(s"delivered at step $at, so not cancelled:") {
+          cancelled.get shouldBe 0
+        }
+        unsafeRun(handedOver.toZStream.take(1).runCollect).toList shouldBe List(1)
+      }
+      withClue(s"interrupted at step $at (delivered: ${received.isDefined}):") {
+        eventually((cancelled.get > 0) shouldBe (opened.get > 0))
+      }
+      fired
+    }
+
     "deliver the stream to an uninterruptible caller, whatever is pending" in atEveryStep {
       at =>
         val released = new AtomicBoolean(false)
@@ -177,6 +357,33 @@ class ZioHandOverSpec extends AnyWordSpec with Matchers with ZioTestSupport {
           released.get shouldBe true
         }
         fired
+    }
+
+    "never falsely discard a live stream when an unrelated FiberRef holds an interrupted Cause" in {
+      val opened = new AtomicInteger(0)
+      val released = new AtomicInteger(0)
+      val stream = ZStream
+        .acquireReleaseWith(ZIO.succeed(opened.incrementAndGet()))(_ =>
+          ZIO.succeed(released.incrementAndGet())
+        )
+        .flatMap(_ => ZStream(1, 2))
+        .toAsyncStream
+
+      val result = unsafeRun(
+        ZIO.scoped {
+          for {
+            userRef <- zio.FiberRef.make[Cause[Nothing]](Cause.interrupt(FiberId.None))
+            handedOver <- userRef.locally(Cause.interrupt(FiberId.None))(
+              stream.preflightCall.toZIO
+            )
+            _ <- ZIO.yieldNow
+            releasedBefore = released.get()
+            items <- handedOver.toZStream.runCollect
+          } yield (releasedBefore, items.toList)
+        }
+      )
+      result shouldBe ((0, List(1, 2)))
+      eventually(released.get shouldBe opened.get)
     }
   }
   // a response as an engine streams it, counting its requests and their releases

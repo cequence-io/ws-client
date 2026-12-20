@@ -5,7 +5,8 @@ import io.cequence.wsclient.stream.impl.{
   CallCompiler,
   LateScope,
   NeutralRunner,
-  StreamRuntime
+  StreamRuntime,
+  Trampoline
 }
 import zio._
 
@@ -22,19 +23,29 @@ import scala.util.{Failure, Success, Try}
  */
 private[wsclient] final class ZioCall[A] private[wsclient] (
   val effect: Task[A],
-  runtime: Runtime[Any]
+  runtime: Runtime[Any],
+  customStart: Option[() => CallRun[A]]
 ) extends NativeCall[A] {
 
-  override def start(): CallRun[A] = {
-    val future = Unsafe.unsafe(implicit unsafe => runtime.unsafe.runToFuture(effect))
-    new CallRun[A] {
-      override def result: Future[A] = future
-      override def cancel(): Unit = {
-        future.cancel()
-        ()
-      }
+  private[wsclient] def this(
+    effect: Task[A],
+    runtime: Runtime[Any]
+  ) =
+    this(effect, runtime, None)
+
+  override def start(): CallRun[A] =
+    customStart match {
+      case Some(startFn) => startFn()
+      case None =>
+        val future = Unsafe.unsafe(implicit unsafe => runtime.unsafe.runToFuture(effect))
+        new CallRun[A] {
+          override def result: Future[A] = future
+          override def cancel(): Unit = {
+            future.cancel()
+            ()
+          }
+        }
     }
-  }
 
   override def backend: String = "zio"
 }
@@ -141,7 +152,8 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
       }
   }
 
-  // the neutral preflight (a non-ZIO stream), interrupted with the fiber: the request is aborted
+  // the neutral or Akka/Pekko preflight (any non-ZIO stream), interrupted with the fiber:
+  // the request is aborted, and a stream that arrived in the same instant is discarded
   def runPreflight[A](stream: AsyncStream[A]): Task[AsyncStream[A]] =
     runPreflightMap[A, AsyncStream[A]](stream, identity, PartialFunction.empty)
 
@@ -155,24 +167,31 @@ private[wsclient] final class ZioCallCompiler(bridges: BridgeCounter) extends Ca
     // a stream that arrived but that nobody got
     def discard(preflighted: AsyncStream[A]): UIO[Unit] =
       ZIO.executorWith(executor =>
-        ZIO.attempt(preflighted.run(_ => ())(executor.asExecutionContext).cancel()).ignore
+        ZIO
+          .attempt(NeutralRunner.discardPreflighted(preflighted)(executor.asExecutionContext))
+          .ignore
       )
 
     ZioHandOver[AsyncStream[A], B] { restore =>
       ZIO.executor.flatMap { executor =>
         ZIO
           .attempt(
-            NeutralRunner.startPreflight(
+            NeutralRunner.startPreflightFor(
               stream,
               StreamRuntime.context(executor.asExecutionContext, bridges)
             )
           )
           .flatMap { run =>
             restore(ZIO.fromFuture(_ => run.result)).onInterrupt(
-              // the cancel completes the result - unless the stream had arrived before it
-              ZIO.succeed(run.cancel()) *> ZIO.suspendSucceed(
-                run.result.value.flatMap(_.toOption).fold[UIO[Unit]](ZIO.unit)(discard)
-              )
+              // cancel aborts the preflight unless it had already decided to succeed; if it
+              // already succeeded (or finishes completing milliseconds later), discard that
+              // stream as soon as `run.result` has it
+              ZIO.succeed {
+                run.cancel()
+                run.result.foreach { preflighted =>
+                  NeutralRunner.discardPreflighted(preflighted)(executor.asExecutionContext)
+                }(Trampoline)
+              }
             )
           }
       }

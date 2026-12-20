@@ -162,6 +162,47 @@ private[wsclient] object NeutralRunner {
     }
   }
 
+  /**
+   * Starts a cancellable preflight of `stream` using its native [[FuturePreflight]] backend
+   * when it has one (keeping Akka / Pekko streams native), or the neutral interpreter
+   * otherwise.
+   */
+  def startPreflightFor[A](
+    stream: AsyncStream[A],
+    ctx: RunContext
+  ): PreflightRun[A] =
+    StreamCompiler.leafOf(stream) match {
+      case Native(leaf: FuturePreflight) => leaf.startPreflight(stream)
+      case _                             => startPreflight(stream, ctx)
+    }
+
+  /**
+   * Releases a preflighted stream nobody will consume: natively when its leaf supports direct
+   * discard (ZIO, Akka / Pekko), synchronously for a neutral `singleShot`, or via a cancelled
+   * run otherwise. Never throws.
+   */
+  def discardPreflighted(
+    stream: AsyncStream[_]
+  )(
+    implicit ec: ExecutionContext
+  ): Unit = {
+    val handled = StreamCompiler.leafOf(stream) match {
+      case Native(leaf: NativePreflight) =>
+        try leaf.discardPreflighted()
+        catch { case NonFatal(_) => false }
+      case _ => false
+    }
+    if (!handled)
+      stream match {
+        case FromCursor(open, "preflight") =>
+          try open(StreamRuntime.context(ec)).cancel()
+          catch { case NonFatal(_) => () }
+        case other =>
+          try other.run(_ => ())(ec).cancel()
+          catch { case NonFatal(_) => () }
+      }
+  }
+
   private[wsclient] trait PreflightRun[A] {
     def result: Future[AsyncStream[A]]
     def cancel(): Unit

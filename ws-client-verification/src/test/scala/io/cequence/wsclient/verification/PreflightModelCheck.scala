@@ -1,6 +1,7 @@
 package io.cequence.wsclient.verification
 
-import io.cequence.wsclient.stream.impl.{Cursor, FromCursor, NeutralRunner}
+import io.cequence.wsclient.stream.{AsyncCall, AsyncStream, CallRun, NativeCall}
+import io.cequence.wsclient.stream.impl.{Cursor, DiscardableCallRun, FromCursor, NeutralRunner}
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
@@ -104,5 +105,143 @@ object PreflightModelCheck extends ModelCheckSuite("neutral preflight") {
       opens.get == 0 || cursor.cancelled.get >= 1,
       s"a cancelled preflight left its cursor open (opens ${opens.get}, cancels ${cursor.cancelled.get})"
     )
+  }
+
+  scenario(
+    "CallRunner RunPreflight: cancel() racing the first element delivers or discards (never leaks)"
+  ) {
+    val ec = new ThreadPerTask
+    val cursor = new ControlledCursor
+    val opens = new AtomicInteger()
+    val stream = FromCursor[Int](
+      _ => {
+        opens.incrementAndGet()
+        cursor
+      },
+      "controlled"
+    )
+
+    val run = stream.preflightCallMap[AsyncStream[Int]](identity)().run()(ec)
+    val producer = thread {
+      cursor.first.trySuccess(Some(1))
+      ()
+    }
+    val canceller = thread(run.cancel())
+    producer.join()
+    canceller.join()
+    ec.joinAll()
+
+    val outcome = run.result.value
+    ensure(outcome.isDefined, "the CallRunner preflight did not end")
+    outcome.get match {
+      case Success(handedOver) =>
+        ensure(
+          cursor.cancelled.get == 0,
+          s"delivered stream was falsely cancelled (${cursor.cancelled.get})"
+        )
+        // clean up the delivered stream
+        NeutralRunner.discardPreflighted(handedOver)(ec)
+        ec.joinAll()
+      case Failure(_: CancellationException) =>
+        ensure(
+          opens.get == 0 || cursor.cancelled.get >= 1,
+          s"CallRunner cancelled preflight leaked its cursor (opens ${opens.get}, cancels ${cursor.cancelled.get})"
+        )
+      case Failure(other) =>
+        ensure(false, s"neither a stream nor a cancellation: $other")
+    }
+  }
+
+  scenario("CallRunner RunPreflight: throwing mapper discards the preflighted stream") {
+    val ec = new ThreadPerTask
+    val cursor = new ControlledCursor
+    val opens = new AtomicInteger()
+    val stream = FromCursor[Int](
+      _ => {
+        opens.incrementAndGet()
+        cursor
+      },
+      "controlled"
+    )
+
+    val run = stream
+      .preflightCallMap[Int](_ => throw new IllegalStateException("map failed"))()
+      .run()(ec)
+    val producer = thread {
+      cursor.first.trySuccess(Some(1))
+      ()
+    }
+    val canceller = thread(run.cancel())
+    producer.join()
+    canceller.join()
+    ec.joinAll()
+
+    val outcome = run.result.value
+    ensure(outcome.isDefined, "the CallRunner preflight did not end")
+    outcome.get match {
+      case Failure(_: IllegalStateException) | Failure(_: CancellationException) =>
+        ensure(
+          opens.get == 0 || cursor.cancelled.get >= 1,
+          s"throwing mapper leaked its cursor (opens ${opens.get}, cancels ${cursor.cancelled.get})"
+        )
+      case other =>
+        ensure(false, s"unexpected outcome: $other")
+    }
+  }
+
+  scenario("CallRunner DiscardableCallRun: cancel() racing completion delivers or discards") {
+    val ec = new ThreadPerTask
+    val started = new AtomicInteger()
+    val cancelled = new AtomicInteger()
+    val discarded = new AtomicInteger()
+    val produced = new AtomicInteger()
+    val promise = Promise[String]()
+
+    val native = new NativeCall[String] {
+      override def start(): CallRun[String] = {
+        started.incrementAndGet()
+        new DiscardableCallRun[String] {
+          override def result: Future[String] = promise.future
+          override def cancel(): Unit = {
+            cancelled.incrementAndGet()
+            promise.tryFailure(new CancellationException("native cancelled"))
+            ()
+          }
+          override def discard(value: Any): Unit = {
+            discarded.incrementAndGet()
+            ()
+          }
+        }
+      }
+      override def backend: String = "controlled-discardable"
+    }
+
+    val run = AsyncCall.fromNative(native).run()(ec)
+    val completer = thread {
+      if (promise.trySuccess("stream-handle")) produced.incrementAndGet()
+      ()
+    }
+    val canceller = thread(run.cancel())
+    completer.join()
+    canceller.join()
+    ec.joinAll()
+
+    val outcome = run.result.value
+    ensure(outcome.isDefined, "the DiscardableCallRun did not end")
+    outcome.get match {
+      case Success("stream-handle") =>
+        ensure(discarded.get == 0, s"delivered value was falsely discarded (${discarded.get})")
+      case Failure(_: CancellationException) =>
+        ensure(
+          started.get == 0 || cancelled.get >= 1,
+          s"started native run was not cancelled (started ${started.get}, cancelled ${cancelled.get})"
+        )
+        ensure(
+          !(started.get > 0 && produced.get > 0) || discarded.get == 1,
+          s"produced handle lost cancel race without discard (produced ${produced.get}, discarded ${discarded.get})"
+        )
+      case other =>
+        ensure(false, s"unexpected outcome: $other")
+    }
   }
 }
