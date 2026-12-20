@@ -15,11 +15,10 @@ import play.api.libs.json.JsValue
  *     by another library, or a payload whose exact bytes were signed (for another charset use
  *     [[RequestBody.Binary]])
  *   - [[RequestBody.Binary]]: bytes, sent unchanged
+ *
+ * New cases (such as file or streamed bodies) may be added in future versions.
  */
 sealed abstract class RequestBody extends Product with Serializable {
-
-  /** The bytes sent. */
-  def bytes: Bytes
 
   /** The `Content-Type` sent unless the caller sends one; `None` for no body. */
   def contentType: Option[String]
@@ -28,14 +27,10 @@ sealed abstract class RequestBody extends Product with Serializable {
 object RequestBody {
 
   case object Empty extends RequestBody {
-    override def bytes: Bytes = Bytes.empty
     override def contentType: Option[String] = None
   }
 
   final case class Json(value: JsValue) extends RequestBody {
-    // as `WSClientEngine.renderJsonBody` renders it
-    override def bytes: Bytes =
-      Bytes.unsafeWrap(io.cequence.wsclient.service.ws.WireFormat.jsonBodyBytes(value))
     override def contentType: Option[String] = Some(JsonContentType)
   }
 
@@ -43,7 +38,6 @@ object RequestBody {
     content: String,
     mediaType: String = TextContentType
   ) extends RequestBody {
-    override def bytes: Bytes = Bytes.utf8(content)
     override def contentType: Option[String] = Some(mediaType)
   }
 
@@ -51,7 +45,6 @@ object RequestBody {
     data: Bytes,
     mediaType: String = BinaryContentType
   ) extends RequestBody {
-    override def bytes: Bytes = data
     override def contentType: Option[String] = Some(mediaType)
   }
 

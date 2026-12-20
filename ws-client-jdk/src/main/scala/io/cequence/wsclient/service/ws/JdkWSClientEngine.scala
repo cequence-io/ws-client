@@ -480,10 +480,10 @@ final class JdkWSClientEngine private[ws] (
   // carry `defaultRecoverErrors` (matching `execRich` so `site.recoverErrors` sees the same
   // exception), body failures carry `mapStreamError`. Cancelling before the head, during a slow
   // non-acceptable error body, or via `discard()` aborts the HTTP exchange on Java 11 and 16+
-  override protected[wsclient] def responsePartStream(
+  override protected def responsePartStream(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
     body: RequestBody,
@@ -877,8 +877,8 @@ final class JdkWSClientEngine private[ws] (
 
   override def execRich(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,

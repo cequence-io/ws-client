@@ -193,11 +193,14 @@ bridges.get   // 0 on the zio-http engine
   default twin, which runs its `execXRich` - correct, but a `Future` leaf - or overrides
   `execXRichCall` too, building the request per run (`AsyncCall.defer`) and delegating to the
   inner engine's call to stay native.
-- **A service on `WSClientWithEngineBase`** runs its own `execXRich` for its calls by default,
-  so an override there (signing, extra headers, metrics) is never bypassed - a `Future` leaf.
-  A service that overrides none of them (or overrides the twins too) sets
-  `override protected def nativeCalls = true`: its calls then go to the engine's own calls -
-  native on `zio-http`.
+- **A service on `WSClientWithEngineBase`** runs its own `execXRich` for the matching call twin
+  by default, so an override there (signing, extra headers, metrics) is not bypassed by that
+  twin - a `Future` leaf. `execRich` / `execStreamRichCall` delegate to `engine.execRich` /
+  `streaming.execStreamRichCall` directly, so a service that signs or decorates via
+  method-specific overrides (such as `execPOSTBodyRich`) must override `execRich` and
+  `execStreamRichCall` too if callers use them. A service that overrides none of them (or
+  overrides the twins too) sets `override protected def nativeCalls = true`: its calls then go
+  to the engine's own calls - native on `zio-http`.
 - **Your own effect type:** wrap it as a `NativeCall` (`AsyncCall.fromNative`): its `start()`
   runs it on its own runtime for any other interpreter (one bridge), and the run's `cancel()`
   should stop it.

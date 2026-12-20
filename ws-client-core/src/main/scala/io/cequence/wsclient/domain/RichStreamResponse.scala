@@ -62,23 +62,28 @@ private[wsclient] final case class SimpleRichStreamResponse(
 ) extends RichStreamResponse
 
 /**
- * What an engine's response stream delivers for `execStreamRichCall`: the [[ResponseHead]]
- * first (as soon as the status and headers arrived), then - for an acceptable status - the
- * body's chunks.
+ * What an engine's response stream delivers for `execStreamRichCall` (since 1.4.0): the
+ * [[ResponseHead]] first (as soon as the status and headers arrived), then - for an acceptable
+ * status - the body's chunks as [[ResponseChunk]]s.
  */
-private[wsclient] sealed trait ResponsePart
+sealed trait ResponsePart
 
 /**
+ * The response head emitted first by `WSClientOutputStreamCore.responsePartStream` (since
+ * 1.4.0).
+ *
  * @param errorBody
- *   for a status that is not acceptable: the start of the body (the stream then ends)
+ *   for a status that is not acceptable: the start of the body (at most 4 KiB; the stream then
+ *   ends)
  */
-private[wsclient] final case class ResponseHead(
+final case class ResponseHead(
   code: Int,
   headers: Map[String, Seq[String]],
   errorBody: Option[String]
 ) extends ResponsePart
 
-private[wsclient] final case class ResponseChunk(bytes: Bytes) extends ResponsePart
+/** A body chunk emitted after [[ResponseHead]] for an acceptable status (since 1.4.0). */
+final case class ResponseChunk(bytes: Bytes) extends ResponsePart
 
 private[wsclient] object RichStreamResponses {
 

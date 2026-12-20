@@ -454,8 +454,8 @@ final class SttpWSClientEngine private[ws] (
 
   override def execRich(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,

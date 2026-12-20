@@ -294,7 +294,10 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
   /**
    * A request with any of the methods GET, POST, PUT, PATCH and DELETE and any
    * [[io.cequence.wsclient.domain.RequestBody]] - JSON of any kind, text sent byte for byte,
-   * bytes, or none (since 1.4.0). See `WSClientEngine.execRich`.
+   * bytes, or none (since 1.4.0). Delegates directly to `engine.execRich` (not to
+   * method-specific overrides such as `execPOSTBodyRich`), so a service that signs or
+   * decorates requests by overriding method-specific methods must override `execRich` (and
+   * `execStreamRichCall` on streaming engines) too. See `WSClientEngine.execRich`.
    */
   def execRich(
     endPoint: PEP,
@@ -306,14 +309,14 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
     engine.execRich(
-      site,
-      method,
-      endPoint.toString,
-      endPointParam,
-      paramTuplesToStrings(params),
-      body,
-      extraHeaders,
-      acceptableStatusCodes
+      site = site,
+      endPoint = endPoint.toString,
+      method = method,
+      endPointParam = endPointParam,
+      params = paramTuplesToStrings(params),
+      body = body,
+      extraHeaders = extraHeaders,
+      acceptableStatusCodes = acceptableStatusCodes
     )
 
   /** [[execRich]] as a call (since 1.4.0) - the engine's own with `nativeCalls`. */
@@ -329,14 +332,14 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
     if (nativeCalls)
       AsyncCall.defer(
         engine.execRichCall(
-          site,
-          method,
-          endPoint.toString,
-          endPointParam,
-          paramTuplesToStrings(params),
-          body,
-          extraHeaders,
-          acceptableStatusCodes
+          site = site,
+          endPoint = endPoint.toString,
+          method = method,
+          endPointParam = endPointParam,
+          params = paramTuplesToStrings(params),
+          body = body,
+          extraHeaders = extraHeaders,
+          acceptableStatusCodes = acceptableStatusCodes
         )
       )
     else
@@ -375,14 +378,14 @@ trait WSClientWithEngineBase[T <: WSClientEngine] extends WSClient with HasWSCli
       case streaming: WSClientOutputStreamCore =>
         AsyncCall.defer(
           streaming.execStreamRichCall(
-            site,
-            method,
-            endPoint.toString,
-            endPointParam,
-            paramTuplesToStrings(params),
-            body,
-            extraHeaders,
-            acceptableStatusCodes
+            site = site,
+            endPoint = endPoint.toString,
+            method = method,
+            endPointParam = endPointParam,
+            params = paramTuplesToStrings(params),
+            body = body,
+            extraHeaders = extraHeaders,
+            acceptableStatusCodes = acceptableStatusCodes
           )
         )
       case _ =>

@@ -100,12 +100,23 @@ object UnbuildableRequestContract {
       "POST" -> (() =>
         engine.execPOSTRich(site, "chat", bodyParams = Seq("a" -> Some(JsString("b"))))
       ),
+      "rich" -> (() =>
+        engine.execRich(
+          site,
+          endPoint = "chat",
+          method = "POST",
+          body = io.cequence.wsclient.domain.RequestBody.Text("x")
+        )
+      ),
       "GET call" -> (() => engine.execGETRichCall(site, "chat").toFuture)
     ) ++ (engine match {
       case streaming: WSClientOutputStreamCore =>
         Seq[Request](
           "json stream" -> (() => streaming.execJsonAsyncStream(site, "chat", "GET").runToSeq),
           "raw stream" -> (() => streaming.execRawAsyncStream(site, "chat", "GET").runToSeq),
+          "stream rich" -> (() =>
+            streaming.execStreamRichCall(site, endPoint = "chat", method = "GET").toFuture
+          ),
           "json publisher" -> (() =>
             subscribed(streaming.execJsonStreamPublisher(site, "chat", "GET"))
           ),

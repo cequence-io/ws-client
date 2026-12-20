@@ -178,14 +178,14 @@ trait WSClientEngine extends WSClientBase {
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
     execRich(
-      site,
-      "PATCH",
-      endPoint,
-      endPointParam,
-      params,
-      RequestBody.Json(body),
-      extraHeaders,
-      acceptableStatusCodes
+      site = site,
+      endPoint = endPoint,
+      method = "PATCH",
+      endPointParam = endPointParam,
+      params = params,
+      body = RequestBody.Json(body),
+      extraHeaders = extraHeaders,
+      acceptableStatusCodes = acceptableStatusCodes
     )
 
   /////////
@@ -259,8 +259,8 @@ trait WSClientEngine extends WSClientBase {
    */
   def execRich(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,
@@ -507,21 +507,21 @@ trait WSClientEngine extends WSClientBase {
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): AsyncCall[RichResponse] =
     execRichCall(
-      site,
-      "PATCH",
-      endPoint,
-      endPointParam,
-      params,
-      RequestBody.Json(body),
-      extraHeaders,
-      acceptableStatusCodes
+      site = site,
+      endPoint = endPoint,
+      method = "PATCH",
+      endPointParam = endPointParam,
+      params = params,
+      body = RequestBody.Json(body),
+      extraHeaders = extraHeaders,
+      acceptableStatusCodes = acceptableStatusCodes
     )
 
   /** [[execRich]] as a call (since 1.4.0). */
   def execRichCall(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,
@@ -530,14 +530,14 @@ trait WSClientEngine extends WSClientBase {
   ): AsyncCall[RichResponse] =
     AsyncCall.future(
       execRich(
-        site,
-        method,
-        endPoint,
-        endPointParam,
-        params,
-        body,
-        extraHeaders,
-        acceptableStatusCodes
+        site = site,
+        endPoint = endPoint,
+        method = method,
+        endPointParam = endPointParam,
+        params = params,
+        body = body,
+        extraHeaders = extraHeaders,
+        acceptableStatusCodes = acceptableStatusCodes
       )
     )
 

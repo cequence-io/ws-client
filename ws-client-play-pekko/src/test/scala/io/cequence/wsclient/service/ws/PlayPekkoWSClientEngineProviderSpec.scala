@@ -238,6 +238,23 @@ class PlayPekkoWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       finally engine.close()
     }
 
+    "honor the rich-request contract (any method and body)" in {
+      val engine = WSClientEngineRegistry(TransportSettings(), Some(expectedEngineId))
+      try
+        io.cequence.wsclient.testkit.RichRequestContract
+          .run(engine)
+          .mismatches(
+            // Play WS's client (AHC) adds a charset to a text/* Content-Type that has none - on
+            // every request; the body is UTF-8 then
+            io.cequence.wsclient.testkit.RichRequestContract.expectedBuffered.map {
+              case ("PUT caller type", _) =>
+                "PUT caller type" -> "PUT text/csv; charset=UTF-8 a,b\n1,2"
+              case line => line
+            }
+          ) shouldBe empty
+      finally engine.close()
+    }
+
     "be discovered and work on a thread whose context class loader cannot see ws-client" in {
       io.cequence.wsclient.testkit.TestServers
         .foreignContextClassLoader(expectedEngineId) shouldBe empty

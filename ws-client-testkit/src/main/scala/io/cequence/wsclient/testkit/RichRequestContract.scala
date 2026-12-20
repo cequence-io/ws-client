@@ -65,6 +65,8 @@ object RichRequestContract {
     "GET" -> "GET - ",
     "POST empty" -> "POST - ",
     "patch lower case" -> "PATCH application/json {\"x\":1}",
+    "execRich context thread" -> "caller-token",
+    "execPATCHBodyRich context thread" -> "caller-token",
     "call" -> "POST text/plain; charset=UTF-8 per run",
     "call runs" -> "2",
     "GET with a body" -> "CequenceWSException: A GET request takes no body (given a text body).",
@@ -98,10 +100,11 @@ object RichRequestContract {
     "prefix aborted request" -> "true",
     "discard aborted request" -> "true",
     "short prefix" -> "5 whole",
-    "timeout before head" -> "TimeoutException",
-    "timeout aborted request" -> "true",
+    "cancel before head" -> "cancelled",
+    "cancel aborted request" -> "true",
     "second body run" -> "fails",
-    "stream GET with a body" -> "CequenceWSException"
+    "stream GET with a body" -> "CequenceWSException",
+    "stream recover refused parity" -> "599"
   )
 
   private final class ContractService(
@@ -141,14 +144,12 @@ object RichRequestContract {
    */
   def run(engine: WSClientEngine): RichRequestContract = {
     implicit val ec: ExecutionContext = ExecutionContext.global
-    implicit val scheduler: io.cequence.wsclient.concurrent.AsyncScheduler =
-      io.cequence.wsclient.concurrent.AsyncScheduler.default
 
     def await[T](f: Future[T]): T = Await.result(f, 30.seconds)
 
     val seen = new AtomicReference[String]("")
     val runs = new java.util.concurrent.atomic.AtomicInteger()
-    val bodyReleased = new CountDownLatch(1)
+    val bodyReleased, lateArrived, releaseLateHead = new CountDownLatch(1)
     val prefixFinished, lateFinished, discardFinished = new CountDownLatch(1)
     val prefixAborted, lateAborted, discardAborted = new AtomicBoolean(false)
 
@@ -163,23 +164,12 @@ object RichRequestContract {
       s"$method ${contentType.getOrElse("-")} $text"
     }
 
-    def send(
-      exchange: HttpExchange,
-      status: Int,
-      body: String,
-      contentType: String,
-      extraHeaders: (String, String)*
-    ): Unit = {
-      val bytes = body.getBytes("UTF-8")
-      exchange.getResponseHeaders.add("Content-Type", contentType)
-      extraHeaders.foreach { case (name, value) =>
-        exchange.getResponseHeaders.add(name, value)
+    def secondRunOutcome(f: => Future[Any]): String =
+      Try(await(f)) match {
+        case Failure(_: java.util.concurrent.TimeoutException) => "hangs"
+        case Failure(_)                                        => "fails"
+        case Success(_)                                        => "runs"
       }
-      exchange.sendResponseHeaders(status, if (bytes.isEmpty) -1 else bytes.length.toLong)
-      val out = exchange.getResponseBody
-      out.write(bytes)
-      out.close()
-    }
 
     // writes until the client goes away (or `seconds` pass): whether it went away
     def writeUntilGone(
@@ -210,7 +200,7 @@ object RichRequestContract {
         )
         if (exchange.getRequestURI.getPath.endsWith("/run")) runs.incrementAndGet()
         seen.set(describe(exchange.getRequestMethod, contentType, body))
-        send(exchange, 200, new String(body, "UTF-8"), "application/json")
+        TestServers.respond(exchange, 200, new String(body, "UTF-8"), "application/json")
       },
       // the head at once, the body only once the test saw the head
       "/held" -> { exchange =>
@@ -226,17 +216,12 @@ object RichRequestContract {
       },
       "/missing" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
-        send(exchange, 404, "not here", "text/plain")
+        TestServers.respond(exchange, 404, "not here", "text/plain")
       },
       "/unavailable" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
-        send(
-          exchange,
-          503,
-          "{\"error\":\"overloaded\"}",
-          "application/json",
-          "Retry-After" -> "7"
-        )
+        exchange.getResponseHeaders.add("Retry-After", "7")
+        TestServers.respond(exchange, 503, "{\"error\":\"overloaded\"}", "application/json")
       },
       "/big" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
@@ -254,22 +239,28 @@ object RichRequestContract {
       },
       "/partial" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
-        send(exchange, 206, "part", "text/plain")
+        TestServers.respond(exchange, 206, "part", "text/plain")
       },
       "/signed" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
         val signed = Option(exchange.getRequestHeaders.getFirst("X-Signed")).isDefined
-        send(exchange, 200, if (signed) "applied" else "not applied", "text/plain")
+        TestServers.respond(
+          exchange,
+          200,
+          if (signed) "applied" else "not applied",
+          "text/plain"
+        )
       },
       "/short" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
-        send(exchange, 200, "hello", "text/plain")
+        TestServers.respond(exchange, 200, "hello", "text/plain")
       },
-      // the head only after 1.5 s
+      // holds the head until the test sees the request and cancels it
       "/late" -> { exchange =>
         exchange.getRequestBody.readAllBytes()
+        lateArrived.countDown()
         try {
-          Thread.sleep(1500)
+          releaseLateHead.await(15, TimeUnit.SECONDS)
           exchange.getResponseHeaders.add("Content-Type", "text/event-stream")
           exchange.sendResponseHeaders(200, 0)
           lateAborted.set(writeUntilGone(exchange, 6, ":keepalive\n\n".getBytes("UTF-8")))
@@ -297,13 +288,18 @@ object RichRequestContract {
       val lines = Seq.newBuilder[(String, String)]
 
       lines += "POST text" -> observe(
-        engine.execRich(site, "POST", "echo", body = RequestBody.jsonText(ForeignJson))
+        engine.execRich(
+          site,
+          endPoint = "echo",
+          method = "POST",
+          body = RequestBody.jsonText(ForeignJson)
+        )
       )
       lines += "PATCH array" -> observe(
         engine.execRich(
           site,
-          "PATCH",
-          "echo",
+          endPoint = "echo",
+          method = "PATCH",
           body = RequestBody.Json(JsArray(Seq(JsNumber(1), JsString("two"))))
         )
       )
@@ -311,14 +307,21 @@ object RichRequestContract {
         engine.execPATCHBodyRich(site, "echo", body = JsString("just a string"))
       )
       lines += "DELETE binary" -> observe(
-        engine.execRich(site, "DELETE", "echo", body = RequestBody.Binary(Bytes(AllBytes)))
+        engine.execRich(
+          site,
+          endPoint = "echo",
+          method = "DELETE",
+          body = RequestBody.Binary(Bytes(AllBytes))
+        )
       )
-      lines += "DELETE no body" -> observe(engine.execRich(site, "DELETE", "echo"))
+      lines += "DELETE no body" -> observe(
+        engine.execRich(site, endPoint = "echo", method = "DELETE")
+      )
       lines += "PUT caller type" -> observe(
         engine.execRich(
           site,
-          "PUT",
-          "echo",
+          endPoint = "echo",
+          method = "PUT",
           body = RequestBody.Text("a,b\n1,2"),
           extraHeaders = Seq("Content-Type" -> "text/csv")
         )
@@ -326,27 +329,80 @@ object RichRequestContract {
       lines += "JSON caller type" -> observe(
         engine.execRich(
           site,
-          "PATCH",
-          "echo",
+          endPoint = "echo",
+          method = "PATCH",
           body = RequestBody.Json(Json.obj("a" -> play.api.libs.json.JsNull)),
           extraHeaders = Seq("Content-Type" -> "application/merge-patch+json")
         )
       )
-      lines += "GET" -> observe(engine.execRich(site, "GET", "echo"))
-      lines += "POST empty" -> observe(engine.execRich(site, "POST", "echo"))
-      lines += "patch lower case" -> observe(
-        engine.execRich(site, "patch", "echo", body = RequestBody.Json(Json.obj("x" -> 1)))
+      lines += "GET" -> observe(engine.execRich(site, endPoint = "echo", method = "GET"))
+      lines += "POST empty" -> observe(
+        engine.execRich(site, endPoint = "echo", method = "POST")
       )
+      lines += "patch lower case" -> observe(
+        engine.execRich(
+          site,
+          endPoint = "echo",
+          method = "patch",
+          body = RequestBody.Json(Json.obj("x" -> 1))
+        )
+      )
+      // requestContextFun runs synchronously on the calling thread (ThreadLocal tokens)
+      val threadToken = new ThreadLocal[String]()
+      val ctxSite = SiteBinding(
+        s"http://127.0.0.1:$port",
+        requestContextFun = Some { () =>
+          val tok = Option(threadToken.get()).getOrElse("MISSING")
+          io.cequence.wsclient.domain
+            .WsRequestContext(authHeaders = Seq("X-Thread-Tok" -> tok))
+        }
+      )
+      val authSeen = new AtomicReference[String]("")
+      TestServers.withServer(
+        "/ctx" -> { exchange =>
+          exchange.getRequestBody.readAllBytes()
+          authSeen.set(
+            Option(exchange.getRequestHeaders.getFirst("X-Thread-Tok")).getOrElse("-")
+          )
+          TestServers.respond(exchange, 200, "{}", "application/json")
+        }
+      ) { ctxPort =>
+        val dynamicSite = ctxSite.copy(coreUrl = s"http://127.0.0.1:$ctxPort")
+        threadToken.set("caller-token")
+        try {
+          val f1 = engine.execRich(
+            dynamicSite,
+            endPoint = "ctx",
+            method = "POST",
+            body = RequestBody.Text("{}")
+          )
+          threadToken.remove()
+          await(f1)
+          lines += "execRich context thread" -> authSeen.get()
+
+          authSeen.set("")
+          threadToken.set("caller-token")
+          val f2 = engine.execPATCHBodyRich(dynamicSite, "ctx", body = Json.obj("k" -> 1))
+          threadToken.remove()
+          await(f2)
+          lines += "execPATCHBodyRich context thread" -> authSeen.get()
+        } finally threadToken.remove()
+      }
       // lazy: a request per run, none before
       val call =
-        engine.execRichCall(site, "POST", "echo/run", body = RequestBody.Text("per run"))
+        engine.execRichCall(
+          site,
+          endPoint = "echo/run",
+          method = "POST",
+          body = RequestBody.Text("per run")
+        )
       Thread.sleep(100)
       lines += "call" -> observe(call.toFuture.flatMap(_ => call.toFuture))
       lines += "call runs" -> runs.get().toString
       lines += "GET with a body" -> failure(
-        engine.execRich(site, "GET", "echo", body = RequestBody.Text("x"))
+        engine.execRich(site, endPoint = "echo", method = "GET", body = RequestBody.Text("x"))
       )
-      lines += "TRACE" -> failure(engine.execRich(site, "TRACE", "echo"))
+      lines += "TRACE" -> failure(engine.execRich(site, endPoint = "echo", method = "TRACE"))
 
       val service = new ContractService(engine, site)
       lines += "service rich" -> observe(
@@ -365,8 +421,7 @@ object RichRequestContract {
       lines += "service stream 206" -> s"${partial.status.code} ${partial.body.fold("None")(body => await(body.runToBytes()).utf8String)}"
       val serviceOnce = await(service.execStreamRich("short", "GET"))
       await(serviceOnce.body.get.runDrain)
-      lines += "service stream second run" ->
-        (if (Try(await(serviceOnce.body.get.runDrain)).isFailure) "fails" else "runs")
+      lines += "service stream second run" -> secondRunOutcome(serviceOnce.body.get.runDrain)
       // nothing listens on port 1: the site's recoverErrors answers
       val recovering = new ContractService(
         engine,
@@ -388,16 +443,16 @@ object RichRequestContract {
       engine match {
         case streaming: WSClientOutputStreamCore =>
           def stream(
-            method: String,
             endPoint: String,
+            method: String,
             body: RequestBody = RequestBody.Empty,
             acceptable: Seq[Int] = Seq(200)
           ): Future[RichStreamResponse] =
             streaming
               .execStreamRichCall(
                 site,
-                method,
-                endPoint,
+                endPoint = endPoint,
+                method = method,
                 body = body,
                 acceptableStatusCodes = acceptable
               )
@@ -407,7 +462,7 @@ object RichRequestContract {
             response.body.fold("None")(body => await(body.runToBytes()).utf8String)
 
           // the call completes with the head while the server still holds the body back
-          val held = Try(Await.result(stream("POST", "held"), 10.seconds))
+          val held = Try(Await.result(stream("held", "POST"), 10.seconds))
           bodyReleased.countDown()
           lines += "head before body" -> (held match {
             case Success(response) =>
@@ -420,14 +475,14 @@ object RichRequestContract {
           })
           lines += "body after head" -> held.map(text).getOrElse("-")
 
-          val posted = await(stream("POST", "echo", RequestBody.jsonText(ForeignJson)))
+          val posted = await(stream("echo", "POST", RequestBody.jsonText(ForeignJson)))
           lines += "stream POST" -> s"${posted.status.code} ${text(posted)}"
 
-          val missing = await(stream("GET", "missing", acceptable = Seq(200, 404)))
+          val missing = await(stream("missing", "GET", acceptable = Seq(200, 404)))
           lines += "acceptable 404" ->
             s"${missing.status.code} ${missing.body.map(_ => text(missing))}"
 
-          val unavailable = await(stream("GET", "unavailable"))
+          val unavailable = await(stream("unavailable", "GET"))
           lines += "not acceptable 503" -> Seq(
             unavailable.status.code.toString,
             unavailable.body.toString,
@@ -435,44 +490,90 @@ object RichRequestContract {
             unavailable.header("retry-after").getOrElse("-")
           ).mkString(" ")
 
-          val big = await(stream("GET", "big"))
+          val big = await(stream("big", "GET"))
           val prefix = await(big.body.get.runToBytesPrefix(1000))
           lines += "prefix" ->
             s"${prefix.bytes.length} ${if (prefix.truncated) "truncated" else "whole"}"
           prefixFinished.await(15, TimeUnit.SECONDS)
           lines += "prefix aborted request" -> prefixAborted.get().toString
 
-          await(stream("GET", "unread")).discard()
+          await(stream("unread", "GET")).discard()
           discardFinished.await(15, TimeUnit.SECONDS)
           lines += "discard aborted request" -> discardAborted.get().toString
 
-          val partialStream = await(streaming.execStreamRich(site, "GET", "partial"))
+          val partialStream =
+            await(streaming.execStreamRich(site, endPoint = "partial", method = "GET"))
           lines += "stream 206" -> s"${partialStream.status.code} ${text(partialStream)}"
 
-          val short = await(stream("GET", "short"))
+          val short = await(stream("short", "GET"))
           val shortPrefix = await(short.body.get.runToBytesPrefix(1000))
           lines += "short prefix" ->
             s"${shortPrefix.bytes.length} ${if (shortPrefix.truncated) "truncated" else "whole"}"
 
-          lines += "timeout before head" -> (Try(
-            await(
-              streaming.execStreamRichCall(site, "GET", "late").timeout(300.millis).toFuture
-            )
-          ) match {
-            case Failure(e) => e.getClass.getSimpleName
-            case Success(_) => "completed"
-          })
+          // cancel only once the server has the request: before, there is nothing to abort
+          val lateRun =
+            streaming.execStreamRichCall(site, endPoint = "late", method = "GET").run()
+          val arrived = lateArrived.await(15, TimeUnit.SECONDS)
+          lateRun.cancel()
+          val lateOutcome = Try(await(lateRun.result))
+          releaseLateHead.countDown()
+          lines += "cancel before head" -> (if (!arrived) "never arrived"
+                                            else
+                                              lateOutcome match {
+                                                case Failure(
+                                                      _: java.util.concurrent.CancellationException
+                                                    ) =>
+                                                  "cancelled"
+                                                case Failure(e) => e.getClass.getSimpleName
+                                                case Success(_) => "completed"
+                                              })
           lateFinished.await(15, TimeUnit.SECONDS)
-          lines += "timeout aborted request" -> lateAborted.get().toString
+          lines += "cancel aborted request" -> lateAborted.get().toString
 
-          val once = await(stream("GET", "short"))
+          val once = await(stream("short", "GET"))
           await(once.body.get.runDrain)
-          lines += "second body run" ->
-            (if (Try(await(once.body.get.runDrain)).isFailure) "fails" else "runs")
+          lines += "second body run" -> secondRunOutcome(once.body.get.runDrain)
 
           lines += "stream GET with a body" -> failure(
-            stream("GET", "echo", RequestBody.Text("x"))
+            stream("echo", "GET", RequestBody.Text("x"))
           ).takeWhile(_ != ':')
+
+          // site.recoverErrors sees the exact same refused-connection exception class in
+          // execStreamRichCall as in execRich (separate closed ports to avoid pool backoff)
+          def freeClosedPort(): Int = {
+            val s = new java.net.ServerSocket(0)
+            val p = s.getLocalPort
+            s.close()
+            p
+          }
+          val seenClass = new AtomicReference[Class[_ <: Throwable]]()
+          val richRefusedSite = SiteBinding(
+            s"http://127.0.0.1:${freeClosedPort()}",
+            recoverErrors = Some(_ => { case e: Throwable =>
+              seenClass.set(e.getClass)
+              SimpleRichResponse(None, StatusData(599, "recovered"), Map.empty)
+            })
+          )
+          await(engine.execRich(richRefusedSite, endPoint = "refused", method = "GET"))
+          val expectedClass = seenClass.get()
+          val streamRefusedSite = SiteBinding(
+            s"http://127.0.0.1:${freeClosedPort()}",
+            recoverErrors = Some(_ => {
+              case e: Throwable if expectedClass != null && e.getClass == expectedClass =>
+                SimpleRichResponse(None, StatusData(599, "recovered"), Map.empty)
+            })
+          )
+          lines += "stream recover refused parity" -> (Try(
+            await(
+              streaming
+                .execStreamRichCall(streamRefusedSite, endPoint = "refused", method = "GET")
+                .toFuture
+            )
+          ) match {
+            case Success(resp) => resp.status.code.toString
+            case Failure(e) =>
+              s"failed: ${e.getClass.getName} (expected ${Option(expectedClass).map(_.getName).getOrElse("null")})"
+          })
 
         case _ => ()
       }

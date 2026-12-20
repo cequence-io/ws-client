@@ -106,37 +106,53 @@ the status and headers arrived** with a `RichStreamResponse`:
   holds all of it.
 
 ```scala
+import io.cequence.wsclient.domain.CequenceWSHttpStatusException
 import io.cequence.wsclient.stream.ZioInterop._
 
 engine
-  .execStreamRichCall(site, "POST", "mcp", body = RequestBody.jsonText(request),
+  .execStreamRichCall(site, "mcp", "POST", body = RequestBody.jsonText(request),
     extraHeaders = Seq("Accept" -> "application/json, text/event-stream"),
     acceptableStatusCodes = Seq(200, 202, 404))
   .toZIO
   .flatMap { response =>
     val session = response.header("Mcp-Session-Id")
-    (response.header("Content-Type"), response.body) match {
-      case (Some(t), Some(body)) if t.startsWith("text/event-stream") =>
-        // JSON events, framed as execJsonStream frames them
-        body.via(JsonStreamPipes.jsonFrames()).toZStream.runCollect
-      case (_, Some(body)) =>
-        body.runToBytesCall(1024 * 1024).toZIO.map(bytes => Chunk(Json.parse(bytes.toArray)))
-      case (_, None) =>
-        ZIO.fail(new SessionExpired(response.status)) // e.g. 404: start a new session
+    response.status.code match {
+      case 404 =>
+        ZIO.succeed(response.discard()) *> ZIO.fail(new SessionExpired(response.status))
+      case 202 =>
+        ZIO.succeed(response.discard()).as(Chunk.empty)
+      case _ =>
+        (response.header("Content-Type"), response.body) match {
+          case (Some(t), Some(body)) if t.startsWith("text/event-stream") =>
+            // JSON events, framed as execJsonStream frames them
+            body.via(JsonStreamPipes.jsonFrames()).toZStream.runCollect
+          case (_, Some(body)) =>
+            body.runToBytesCall(1024 * 1024).toZIO.map(bytes => Chunk(Json.parse(bytes.toArray)))
+          case (_, None) =>
+            val status = response.status
+            ZIO.fail(
+              new CequenceWSHttpStatusException(s"HTTP ${status.code}", status.code, status.message)
+            )
+        }
     }
   }
 ```
 
 - **The body is single-run.** Run it to its end, cancel its run, or `discard()` a body you
   will not read (it is started and cancelled at once, which aborts the request): an abandoned
-  body holds its connection until the server or an idle timeout closes it. A second run fails.
-- **Cancelling** the call before the head arrived aborts the request (on `jdk`: on Java 16+;
-  Java 11 aborts it once the head arrived). On `zio-http` the call and the body are native ZIO
-  (`toZIO`, `toZStream`, `toZByteStream`: no bridge); on the Akka / Pekko engines the body is
-  the engine's own `Source`.
-- **Time:** the wait for the head is bounded by the engine's request timeout, the body as on the
-  engine's other streams (the gaps between chunks). To bound the wait for the head tighter on
-  one call, time the call out with an `onLate` that discards a response arriving at the very
+  body holds its connection until the server closes it (or, on engines whose idle timer is
+  already running, until that timeout fires; on `jdk` the body idle timeout starts only once
+  `response.body` is read). A second run fails.
+- **Cancelling** the call before the head arrived aborts the request at once on `zio-http` and
+  `jdk` with Java 16+, and once the head arrives on `jdk` with Java 11 and on the Akka / Pekko
+  engines. On `zio-http` the call and the body are native ZIO (`toZIO`, `toZStream`,
+  `toZByteStream`: no bridge); on the Akka / Pekko engines the body is the engine's own `Source`.
+- **Time:** the wait for the head is bounded by the engine's request timeout; the streamed body
+  is bounded per engine - `jdk` and `zio-http` bound only the gaps between chunks
+  (`readTimeout`), `pekko-http` uses Pekko's `pekko.http.client.idle-timeout` (60 s by default,
+  not `readTimeout`), and the Play stream engines cap the whole exchange by `requestTimeout`
+  (60 s by default) as well as `readTimeout`. To bound the wait for the head tighter on one
+  call, time the call out with an `onLate` that discards a response arriving at the very
   instant of the limit (a plain `timeout` may drop it unread, holding its request open):
 
   ```scala
@@ -144,12 +160,14 @@ engine
     onLate = _.foreach(_.discard()), onUnscheduled = _ => ())
   ```
 
-  Bound the body's run on its own (on ZIO, e.g. `toZStream.timeoutFail(...)(d)` per event). No
-  engine copy is needed for a different timeout.
+  Bound the body's run on its own (on ZIO, e.g. `toZStream.timeoutFail(...)(d)` per event); on
+  the Play stream engines a longer streamed body also needs a larger `requestTimeout`
+  (`engine.copy(...)`).
 - **Failures** before the head (no connection, no head within the request timeout) go through
   the site's `recoverErrors`, as for `execRich` - a recovered response comes back buffered.
   Failures of the body carry the Cequence exception taxonomy, as the engine's other streams. A
-  request that cannot be built fails with that exception itself.
+  request that cannot be built is not wrapped in `CequenceWSException`, though it is still
+  offered to the site's `recoverErrors`.
 - **Engines:** `jdk`, `zio-http`, `pekko-http` and the Play stream engines stream it. A service on
   `WSClientWithEngineBase` has `execStreamRichCall` / `execStreamRich` on any engine. On a
   streaming engine the request goes to the engine's stream, so the service's own `execXRich`

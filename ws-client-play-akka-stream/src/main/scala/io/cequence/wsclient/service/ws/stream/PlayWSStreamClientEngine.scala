@@ -307,11 +307,13 @@ class PlayWSStreamClientEngine(
 
   // the response's head first, then its body (`execStreamRichCall`), as a NATIVE leaf: the
   // request is sent per run, its body never exposed before the status was checked; a run that
-  // ends before the head arrived aborts the request (`StreamedBody`), as on the raw stream
-  override protected[wsclient] def responsePartStream(
+  // ends before the head arrived aborts the request (`StreamedBody`), as on the raw stream.
+  // Pre-head failures use `defaultRecoverErrors` (matching `execRich` so `site.recoverErrors`
+  // sees the same exception without premature ERROR logging); body failures use `handleException`
+  override protected def responsePartStream(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
     body: RequestBody,
@@ -326,13 +328,16 @@ class PlayWSStreamClientEngine(
               getWSRequestOptional(site, Some(endPoint), endPointParam, params, extraHeaders),
               body
             )
-
-            StreamedBody
-              .of[ResponsePart](
-                streamedResponse(request.withMethod(method), acceptable).map(_.parts)
+            val headRecover =
+              PlayWSClientEngine.defaultRecoverErrors(
+                serviceAndEndpoint(site, Some(endPoint))
               )
-              // the Cequence taxonomy, as on the raw stream
-              .recover(handleException[ResponsePart](site, endPoint))
+
+            StreamedBody.of[ResponsePart](
+              streamedResponse(request.withMethod(method), acceptable).recover {
+                case e if headRecover.isDefinedAt(e) => headRecover(e); throw e
+              }.map(_.parts(handleException[ResponsePart](site, endPoint)))
+            )
           }
         )
         .mapMaterializedValue(_ => NotUsed)

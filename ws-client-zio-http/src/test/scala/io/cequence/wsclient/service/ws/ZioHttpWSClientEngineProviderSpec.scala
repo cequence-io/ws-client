@@ -435,6 +435,38 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       } finally engine.close()
     }
 
+    "close non-acceptable execStreamRichCall responses natively on ZIO without using engine.ec" in {
+      import io.cequence.wsclient.stream.ZioInterop._
+      val ecTasks = new java.util.concurrent.atomic.AtomicInteger(0)
+      val countingEc = new scala.concurrent.ExecutionContext {
+        override def execute(runnable: Runnable): Unit = {
+          ecTasks.incrementAndGet()
+          ec.execute(runnable)
+        }
+        override def reportFailure(cause: Throwable): Unit = ec.reportFailure(cause)
+      }
+      val engine = ZioHttpWSClientEngine.owned(TransportSettings())(countingEc)
+      try
+        withServer("/unavailable" -> { exchange =>
+          exchange.getRequestBody.readAllBytes()
+          respond(exchange, 503, """{"error":"overloaded"}""")
+        }) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          val (task, bridges) = io.cequence.wsclient.stream.CallDiagnostics.counted(
+            engine.execStreamRichCall(site, endPoint = "unavailable", method = "GET").toZIO
+          )
+          val response = zio.Unsafe.unsafe { implicit unsafe =>
+            Await.result(zio.Runtime.default.unsafe.runToFuture(task), 30.seconds)
+          }
+          response.status.code shouldBe 503
+          response.status.message shouldBe """{"error":"overloaded"}"""
+          response.body shouldBe None
+          bridges.get shouldBe 0
+          ecTasks.get shouldBe 0
+        }
+      finally engine.close()
+    }
+
     "fail a call whose response stalls after the headers within the request / read timeout" in {
       // up to 1.1.4 the jdk and sttp engines hung forever: java.net.http's HttpRequest.timeout
       // stops at the response headers

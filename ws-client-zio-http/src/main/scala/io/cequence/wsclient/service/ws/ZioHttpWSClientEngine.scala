@@ -677,8 +677,8 @@ final class ZioHttpWSClientEngine private[ws] (
 
   override def execRich(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,
@@ -701,8 +701,8 @@ final class ZioHttpWSClientEngine private[ws] (
 
   override def execRichCall(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,
@@ -848,44 +848,85 @@ final class ZioHttpWSClientEngine private[ws] (
       runtime
     )
 
-  // the response's head, then its parts, as a NATIVE ZIO leaf (`execStreamRichCall`)
-  override protected[wsclient] def responsePartStream(
+  // the response's head, then its parts, as a NATIVE ZIO leaf (`execStreamRichCall`):
+  // pre-head failures carry the `execRich` default normalization (matching `execRich` so
+  // `site.recoverErrors` sees the same exception); body failures carry `mapStreamError`. For a
+  // non-acceptable status the child request scope closes immediately after reading the bounded
+  // diagnostic body, before `ResponseHead` is emitted
+  override protected def responsePartStream(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
     body: RequestBody,
     extraHeaders: Seq[(String, String)],
     acceptable: Int => Boolean
-  ): AsyncStream[ResponsePart] =
+  ): AsyncStream[ResponsePart] = {
+    val label = serviceAndEndpoint(site, Some(endPoint))
+    val headErrorMapper: Cause[Throwable] => Cause[Throwable] = cause =>
+      ZioCompiler.failureOf(cause).fold(cause) {
+        // a request that cannot be built: that exception itself
+        case unbuilt: ZioHttpWSClientEngine.UnbuiltRequest => Cause.fail(unbuilt.getCause)
+        case error => Cause.fail(mapHeadError(label, error))
+      }
+    val bodyErrorMapper: Cause[Throwable] => Cause[Throwable] = cause =>
+      ZioCompiler.failureOf(cause).fold(cause) { error =>
+        Cause.fail(mapStreamError(site, endPoint)(error))
+      }
+
     ZioInterop.engineLeaf(
-      ZStream
-        .unwrapScoped[Any](
-          streamedResponse(
-            site,
-            Method.fromString(method),
-            endPoint,
-            endPointParam,
-            params,
-            extraHeaders,
-            requestBody(body),
-            defaultContentType(body),
-            acceptable
-          ).map { case (head, chunks) =>
-            ZStream.succeed[ResponsePart](head) ++
-              chunks.map(chunk => ResponseChunk(ZioCompiler.FromChunk(chunk)))
+      ZStream.unwrapScoped[Any](
+        ZIO.scopeWith { outerScope =>
+          outerScope.fork.flatMap { requestScope =>
+            streamedResponse(
+              site,
+              Method.fromString(method),
+              endPoint,
+              endPointParam,
+              params,
+              extraHeaders,
+              requestBody(body),
+              defaultContentType(body),
+              acceptable
+            ).provideSomeEnvironment[Any](_.add[Scope](requestScope))
+              .mapErrorCause(headErrorMapper)
+              .flatMap { case (head, chunks) =>
+                if (head.errorBody.isDefined)
+                  requestScope.close(Exit.unit).as(ZStream.succeed[ResponsePart](head))
+                else
+                  ZIO.succeed(
+                    ZStream.succeed[ResponsePart](head) ++
+                      chunks
+                        .map(chunk => ResponseChunk(ZioCompiler.FromChunk(chunk)))
+                        .mapErrorCause(bodyErrorMapper)
+                  )
+              }
           }
-        )
-        .mapErrorCause(cause =>
-          ZioCompiler.failureOf(cause).fold(cause) {
-            // a request that cannot be built: that exception itself
-            case unbuilt: ZioHttpWSClientEngine.UnbuiltRequest => Cause.fail(unbuilt.getCause)
-            case error => Cause.fail(mapStreamError(site, endPoint)(error))
-          }
-        ),
+        }
+      ),
       runtime
     )
+  }
+
+  private def mapHeadError(
+    label: String,
+    e: Throwable
+  ): Throwable = {
+    val normalized = e match {
+      case p: PrematureChannelClosureException => closedBeforeResponse(label, p)
+      case other                               => other
+    }
+    val defaultPF = ZioHttpWSClientEngine.defaultRecoverErrors(label)
+    if (defaultPF.isDefinedAt(normalized))
+      try {
+        defaultPF(normalized)
+        normalized
+      } catch {
+        case NonFatal(mapped) => mapped
+      }
+    else normalized
+  }
 
   // the response body as received, once the status was checked (2xx, else a structured
   // failure); built per call - the request context, the body and the request itself are

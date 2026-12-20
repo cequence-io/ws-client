@@ -622,8 +622,8 @@ class PekkoHttpWSClientEngine(
 
   override def execRich(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String] = None,
     params: Seq[(String, Option[Any])] = Nil,
     body: RequestBody = RequestBody.Empty,
@@ -631,21 +631,25 @@ class PekkoHttpWSClientEngine(
     acceptableStatusCodes: Seq[Int] = defaultAcceptableStatusCodes
   ): Future[RichResponse] =
     WSClientEngine.withRequestMethod(method, body) { m =>
-      // a request that cannot be built fails the future (never the call)
-      Future
-        .fromTry(scala.util.Try(requestEntity(body)))
-        .flatMap(entity =>
-          execRequest(
-            site,
-            requestMethod(m),
-            endPoint,
-            endPointParam,
-            params,
-            extraHeaders,
-            entity,
-            acceptableStatusCodes
-          )
+      // evaluate entity and request (including site.requestContextFn) synchronously on the
+      // calling thread, as execGETRich / execPOSTBodyRich do; a request that cannot be built
+      // fails the future (never throws at the call)
+      scala.util.Try(
+        buildRequest(
+          site,
+          requestMethod(m),
+          endPoint,
+          endPointParam,
+          params,
+          extraHeaders,
+          requestEntity(body)
         )
+      ) match {
+        case scala.util.Success(request) =>
+          execBuiltRequest(site, request, endPoint, acceptableStatusCodes)
+        case scala.util.Failure(e) =>
+          Future.failed(e)
+      }
     }
 
   override def execRawStream(
@@ -685,11 +689,13 @@ class PekkoHttpWSClientEngine(
   // the response's head first, then its body (`execStreamRichCall`), as a NATIVE leaf (an
   // Akka / Pekko consumer gets this Source): the request is sent per run, its body never
   // exposed before the status was checked; a run that ends before the head arrived aborts the
-  // request (`StreamedBody`), as on the raw stream
-  override protected[wsclient] def responsePartStream(
+  // request (`StreamedBody`), as on the raw stream. Pre-head failures use `defaultRecoverErrors`
+  // (matching `execRich` so `site.recoverErrors` sees the same exception without premature ERROR
+  // logging); body failures use `handleException`
+  override protected def responsePartStream(
     site: SiteBinding,
-    method: String,
     endPoint: String,
+    method: String,
     endPointParam: Option[String],
     params: Seq[(String, Option[Any])],
     body: RequestBody,
@@ -700,7 +706,7 @@ class PekkoHttpWSClientEngine(
       Source
         .lazySource(() =>
           // a request that cannot be built fails the run with that exception itself - outside
-          // the taxonomy `recover`, which is for the failures of a request that was sent
+          // the head / body error mappers, which are for failures of a request that was sent
           scala.util.Try(
             buildRequest(
               site,
@@ -714,9 +720,15 @@ class PekkoHttpWSClientEngine(
           ) match {
             case scala.util.Failure(e) => Source.failed[ResponsePart](e)
             case scala.util.Success(request) =>
-              StreamedBody
-                .of[ResponsePart](streamedResponse(request, acceptable).map(_.parts))
-                .recover(handleException[ResponsePart](site, endPoint))
+              val headRecover =
+                PekkoHttpWSClientEngine.defaultRecoverErrors(
+                  serviceAndEndpoint(site, Some(endPoint))
+                )
+              StreamedBody.of[ResponsePart](
+                streamedResponse(request, acceptable).recover {
+                  case e if headRecover.isDefinedAt(e) => headRecover(e); throw e
+                }.map(_.parts(handleException[ResponsePart](site, endPoint)))
+              )
           }
         )
         .mapMaterializedValue(_ => NotUsed)
@@ -975,7 +987,15 @@ class PekkoHttpWSClientEngine(
   ): Future[RichResponse] = {
     val request =
       buildRequest(site, method, endPoint, endPointParam, params, extraHeaders, entity)
+    execBuiltRequest(site, request, endPoint, acceptableStatusCodes)
+  }
 
+  private def execBuiltRequest(
+    site: SiteBinding,
+    request: HttpRequest,
+    endPoint: String,
+    acceptableStatusCodes: Seq[Int]
+  ): Future[RichResponse] =
     singleRequestWithTimeout(request).flatMap { rawResponse =>
       val readTimeout = timeouts.readTimeout.getOrElse(defaultReadoutTimeout)
 
@@ -1000,7 +1020,6 @@ class PekkoHttpWSClientEngine(
         )
       }
     }.recover(recoverErrors(site)(serviceAndEndpoint(site, Some(endPoint))))
-  }
 
   ///////////
   // Close //

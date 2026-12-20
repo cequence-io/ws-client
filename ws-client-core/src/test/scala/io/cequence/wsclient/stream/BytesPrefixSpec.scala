@@ -76,9 +76,10 @@ class BytesPrefixSpec extends AnyWordSpec with Matchers {
 
   "RequestBody" should {
 
-    "send text as its UTF-8 bytes and JSON as every JSON body" in {
-      RequestBody.Text("é{}").bytes.toArray.toSeq shouldBe "é{}".getBytes("UTF-8").toSeq
-      RequestBody.Json(Json.arr(1, "a")).bytes.utf8String shouldBe "[1,\"a\"]"
+    "expose default content types and build jsonText as UTF-8 text" in {
+      RequestBody.Text("é{}").contentType shouldBe Some("text/plain; charset=UTF-8")
+      RequestBody.Json(Json.arr(1, "a")).contentType shouldBe Some("application/json")
+      RequestBody.jsonText("{ }") shouldBe RequestBody.Text("{ }", "application/json")
       RequestBody.jsonText("{ }").contentType shouldBe Some("application/json")
       RequestBody.Empty.contentType shouldBe None
       RequestBody.Binary(Bytes(Array[Byte](1))).contentType shouldBe

@@ -169,15 +169,18 @@ the method-specific calls. `execPATCHBodyRich` is the `PATCH` counterpart of `ex
 
 ```scala
 // JSON rendered with another library (e.g. zio-json), sent exactly as rendered
-engine.execRich(site, "POST", "hooks", body = RequestBody.jsonText(rendered),
+engine.execRich(site, "hooks", "POST", body = RequestBody.jsonText(rendered),
   extraHeaders = Seq("X-Signature" -> hmac(rendered)))
 
-engine.execRich(site, "DELETE", "items", body = RequestBody.Json(Json.arr("a", "b")))
+engine.execRich(site, "items", "DELETE", body = RequestBody.Json(Json.arr("a", "b")))
 ```
 
 Services on `WSClientWithEngineBase` have the same methods (`execRich`, `execRichCall`), with the
-endpoint first, as their other calls do. For a response that should be streamed, with its status
-and headers available first, see
+endpoint first as on the engine. Note that `WSClientWithEngineBase.execRich` delegates directly
+to `engine.execRich` (not through method-specific overrides such as `execPOSTBodyRich`), so a
+service that signs or decorates requests by overriding method-specific methods must override
+`execRich` (and `execStreamRichCall` on streaming engines) too if callers use them. For a
+response that should be streamed, with its status and headers available first, see
 [Status and headers first](streaming.md#status-and-headers-first-execstreamrichcall).
 
 ## Request signing

@@ -32,8 +32,18 @@ private[wsclient] final case class StreamedResponse(
 
   /** The head, then the body's chunks (`execStreamRichCall`). */
   def parts: Source[ResponsePart, Any] =
+    parts(PartialFunction.empty)
+
+  /**
+   * The head, then the body's chunks (`execStreamRichCall`), with `bodyRecover` applied only
+   * to failures of the body stream (leaving pre-head failures normalized for
+   * `site.recoverErrors`).
+   */
+  def parts(bodyRecover: PartialFunction[Throwable, ResponsePart]): Source[ResponsePart, Any] =
     Source.single[ResponsePart](head) ++
-      body.map(chunk => ResponseChunk(SourceCompiler.FromByteString(chunk)))
+      body
+        .map(chunk => ResponseChunk(SourceCompiler.FromByteString(chunk)): ResponsePart)
+        .recover(bodyRecover)
 }
 
 private[wsclient] object StreamedResponse {
