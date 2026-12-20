@@ -266,6 +266,278 @@ class JdkWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
       finally engine.close()
     }
 
+    "not pull body bytes or arm the idle timeout before response.body is read" in {
+      val readTimeoutMs = 300
+      val chunksWritten = new java.util.concurrent.atomic.AtomicInteger(0)
+      val allowBody = new java.util.concurrent.CountDownLatch(1)
+      val engine = WSClientEngineRegistry.outputStreamed(
+        TransportSettings(timeouts = Timeouts(readTimeout = Some(readTimeoutMs))),
+        Some(expectedEngineId)
+      )
+      try
+        withServer(
+          "/slowstart" -> { (exchange: HttpExchange) =>
+            exchange.getRequestBody.readAllBytes()
+            exchange.getResponseHeaders.add("Content-Type", "text/plain")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.getResponseBody.flush()
+            allowBody.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            val out = exchange.getResponseBody
+            out.write("after-pause".getBytes("UTF-8"))
+            out.close()
+          },
+          "/eager" -> { (exchange: HttpExchange) =>
+            exchange.getRequestBody.readAllBytes()
+            exchange.getResponseHeaders.add("Content-Type", "application/octet-stream")
+            exchange.sendResponseHeaders(200, 0)
+            val out = exchange.getResponseBody
+            val chunk = Array.fill[Byte](16 * 1024)('x'.toByte)
+            try {
+              var i = 0
+              while (i < 64) {
+                out.write(chunk)
+                out.flush()
+                chunksWritten.incrementAndGet()
+                i += 1
+              }
+            } catch {
+              case _: java.io.IOException => ()
+            } finally scala.util.Try(exchange.close())
+          }
+        ) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+
+          // pause longer than readTimeout after head arrival before touching response.body
+          val resp = Await.result(
+            engine.execStreamRichCall(site, endPoint = "slowstart", method = "GET").toFuture,
+            10.seconds
+          )
+          resp.status.code shouldBe 200
+          Thread.sleep(readTimeoutMs + 200L)
+          allowBody.countDown()
+          Await
+            .result(resp.body.get.runToBytes(), 10.seconds)
+            .utf8String shouldBe "after-pause"
+
+          // discarding an eager stream without reading body aborts promptly
+          val eager = Await.result(
+            engine.execStreamRichCall(site, endPoint = "eager", method = "GET").toFuture,
+            10.seconds
+          )
+          eager.status.code shouldBe 200
+          eager.discard()
+        }
+      finally engine.close()
+    }
+
+    "abort the connection when execStreamRichCall is cancelled during a slow non-2xx error body" in {
+      val firstChunkSent = new java.util.concurrent.CountDownLatch(1)
+      val serverAborted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val serverDone = new java.util.concurrent.CountDownLatch(1)
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        withServer(
+          "/slow503" -> { (exchange: HttpExchange) =>
+            exchange.getRequestBody.readAllBytes()
+            try {
+              exchange.getResponseHeaders.add("Content-Type", "text/plain")
+              exchange.sendResponseHeaders(503, 0)
+              val out = exchange.getResponseBody
+              val chunk = Array.fill[Byte](256)('e'.toByte)
+              var i = 0
+              while (i < 40) {
+                out.write(chunk)
+                out.flush()
+                if (i == 0) firstChunkSent.countDown()
+                Thread.sleep(100)
+                i += 1
+              }
+              out.close()
+            } catch {
+              case _: java.io.IOException => serverAborted.set(true)
+            } finally {
+              scala.util.Try(exchange.close())
+              serverDone.countDown()
+            }
+          }
+        ) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          val run =
+            engine.execStreamRichCall(site, endPoint = "slow503", method = "GET").run()
+          firstChunkSent.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          run.cancel()
+          val cancelled = scala.util.Try(Await.result(run.result, 10.seconds))
+          cancelled.failed.get shouldBe a[java.util.concurrent.CancellationException]
+          serverDone.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          serverAborted.get() shouldBe true
+        }
+      finally engine.close()
+    }
+
+    "abort the connection when execRawAsyncStream is cancelled before the response head arrives" in {
+      val requestArrived = new java.util.concurrent.CountDownLatch(1)
+      val releaseHead = new java.util.concurrent.CountDownLatch(1)
+      val serverAborted = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val serverDone = new java.util.concurrent.CountDownLatch(1)
+      val engine =
+        WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      try
+        withServer(
+          "/latehead" -> { (exchange: HttpExchange) =>
+            exchange.getRequestBody.readAllBytes()
+            requestArrived.countDown()
+            releaseHead.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            try {
+              exchange.getResponseHeaders.add("Content-Type", "application/octet-stream")
+              exchange.sendResponseHeaders(200, 0)
+              val out = exchange.getResponseBody
+              val chunk = Array.fill[Byte](16 * 1024)('a'.toByte)
+              var i = 0
+              while (i < 300) {
+                out.write(chunk)
+                out.flush()
+                Thread.sleep(10)
+                i += 1
+              }
+              out.close()
+            } catch {
+              case _: java.io.IOException => serverAborted.set(true)
+            } finally {
+              scala.util.Try(exchange.close())
+              serverDone.countDown()
+            }
+          }
+        ) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          val run = engine.execRawAsyncStream(site, "latehead", "GET").run(_ => ())
+          requestArrived.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          run.cancel()
+          Thread.sleep(100)
+          releaseHead.countDown()
+          serverDone.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          serverAborted.get() shouldBe true
+        }
+      finally engine.close()
+    }
+
+    "not count a slow subscriber's blocking onNext as upstream idle time" in {
+      val firstConsumed, secondConsumed = new java.util.concurrent.CountDownLatch(1)
+      val engine = WSClientEngineRegistry.outputStreamed(
+        TransportSettings(
+          timeouts = Timeouts(readTimeout = Some(1000), requestTimeout = Some(5000))
+        ),
+        Some(expectedEngineId)
+      )
+      try
+        withServer(
+          "/slowconsumer" -> { (exchange: HttpExchange) =>
+            exchange.getRequestBody.readAllBytes()
+            exchange.getResponseHeaders.add("Content-Type", "text/plain")
+            exchange.sendResponseHeaders(200, 0)
+            val out = exchange.getResponseBody
+            out.write("first".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            out.flush()
+            firstConsumed.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            out.write("-second".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            out.flush()
+            secondConsumed.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            // idle for less than the timeout, but for more than it with the subscriber's 900 ms
+            Thread.sleep(400)
+            out.write("-third".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            out.flush()
+            out.close()
+          }
+        ) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          val chunks = new java.util.concurrent.CopyOnWriteArrayList[String]()
+          val error = new java.util.concurrent.atomic.AtomicReference[Throwable]()
+          val done = new java.util.concurrent.CountDownLatch(1)
+          engine
+            .execRawStreamPublisher(site, "slowconsumer", "GET", None, Nil, Nil, Nil)
+            .subscribe(new java.util.concurrent.Flow.Subscriber[java.nio.ByteBuffer] {
+              // all at once: demand that appears again would restart the idle clock
+              override def onSubscribe(s: java.util.concurrent.Flow.Subscription): Unit =
+                s.request(Long.MaxValue)
+              override def onNext(buf: java.nio.ByteBuffer): Unit = {
+                val arr = new Array[Byte](buf.remaining())
+                buf.get(arr)
+                chunks.add(new String(arr, java.nio.charset.StandardCharsets.UTF_8))
+                // blocks on the second chunk: the first may arrive within onSubscribe, before the
+                // idle timer is started
+                if (firstConsumed.getCount > 0) firstConsumed.countDown()
+                else if (secondConsumed.getCount > 0) {
+                  Thread.sleep(900)
+                  secondConsumed.countDown()
+                }
+              }
+              override def onError(t: Throwable): Unit = {
+                error.set(t)
+                done.countDown()
+              }
+              override def onComplete(): Unit = done.countDown()
+            })
+          done.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          Option(error.get()) shouldBe None
+          chunks.toArray.mkString shouldBe "first-second-third"
+        }
+      finally engine.close()
+    }
+
+    "stop the idle timer without a late onError when a raw stream subscriber throws in onNext" in {
+      val serverDone = new java.util.concurrent.CountDownLatch(1)
+      val engine = WSClientEngineRegistry.outputStreamed(
+        TransportSettings(
+          timeouts = Timeouts(readTimeout = Some(250), requestTimeout = Some(5000))
+        ),
+        Some(expectedEngineId)
+      )
+      try
+        withServer(
+          "/throwsub" -> { (exchange: HttpExchange) =>
+            exchange.getRequestBody.readAllBytes()
+            try {
+              exchange.getResponseHeaders.add("Content-Type", "text/plain")
+              exchange.sendResponseHeaders(200, 0)
+              val out = exchange.getResponseBody
+              out.write("boom".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+              out.flush()
+              Thread.sleep(1500)
+              out.close()
+            } catch {
+              case _: java.io.IOException => ()
+            } finally {
+              scala.util.Try(exchange.close())
+              serverDone.countDown()
+            }
+          }
+        ) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          val threw = new java.util.concurrent.CountDownLatch(1)
+          val errors = new java.util.concurrent.atomic.AtomicInteger(0)
+          engine
+            .execRawStreamPublisher(site, "throwsub", "GET", None, Nil, Nil, Nil)
+            .subscribe(new java.util.concurrent.Flow.Subscriber[java.nio.ByteBuffer] {
+              override def onSubscribe(s: java.util.concurrent.Flow.Subscription): Unit =
+                s.request(Long.MaxValue)
+              override def onNext(buf: java.nio.ByteBuffer): Unit = {
+                threw.countDown()
+                throw new RuntimeException("subscriber failure")
+              }
+              override def onError(t: Throwable): Unit = {
+                errors.incrementAndGet()
+                ()
+              }
+              override def onComplete(): Unit = ()
+            })
+          threw.await(5, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          // wait well past the 250 ms idle timeout: no late onError should arrive
+          Thread.sleep(500)
+          errors.get() shouldBe 0
+        }
+      finally engine.close()
+    }
+
     "speak the configured HTTP version" in {
       // java.net.http defaults to HTTP/2: over plain http it offers an h2c upgrade
       def upgradeHeaderSent(settings: TransportSettings): Boolean = {

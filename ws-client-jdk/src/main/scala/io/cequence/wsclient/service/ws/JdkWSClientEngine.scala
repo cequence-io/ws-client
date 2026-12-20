@@ -8,13 +8,21 @@ import io.cequence.wsclient.service.{
 }
 import io.cequence.wsclient.service.spi.{HttpVersion, TransportSettings}
 import io.cequence.wsclient.stream.{
+  AsyncStream,
   BoundedBodyReader,
+  Bytes,
   DeferredPublisher,
   ErrorMappedPublisher,
-  AsyncStream,
-  Bytes,
   StreamTransformers,
   TransformPublisher
+}
+import io.cequence.wsclient.stream.impl.{
+  Cursor,
+  Cursors,
+  FromCursor,
+  RunContext,
+  SubscriberCursor,
+  Trampoline
 }
 import play.api.libs.json.JsValue
 
@@ -25,6 +33,7 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse, HttpTimeoutExceptio
 import java.net.{ConnectException, URI, URISyntaxException, URLEncoder, UnknownHostException}
 import java.nio.channels.UnresolvedAddressException
 import java.time.Duration
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import java.util.concurrent.{CompletableFuture, CompletionException, CompletionStage}
 import scala.concurrent.{blocking, ExecutionContext, Future, Promise}
 import scala.util.control.NonFatal
@@ -466,7 +475,11 @@ final class JdkWSClientEngine private[ws] (
       }
     )
 
-  // the response's head first, then its body (`execStreamRichCall`) - as the raw stream
+  // the response's head first, then its body (`execStreamRichCall`): the head arrives before
+  // any body byte is requested and before the body's idle timeout is armed; pre-head failures
+  // carry `defaultRecoverErrors` (matching `execRich` so `site.recoverErrors` sees the same
+  // exception), body failures carry `mapStreamError`. Cancelling before the head, during a slow
+  // non-acceptable error body, or via `discard()` aborts the HTTP exchange on Java 11 and 16+
   override protected[wsclient] def responsePartStream(
     site: SiteBinding,
     method: String,
@@ -477,32 +490,236 @@ final class JdkWSClientEngine private[ws] (
     extraHeaders: Seq[(String, String)],
     acceptable: Int => Boolean
   ): AsyncStream[ResponsePart] =
-    AsyncStream.fromPublisher[ResponsePart](() =>
-      new DeferredPublisher[ResponsePart](() =>
-        withoutLinkageError {
-          new ErrorMappedPublisher[ResponsePart](
-            sendForStream[ResponsePart](
-              streamRequest(site, method, endPoint, endPointParam, params, body, extraHeaders),
-              acceptable
-            ) {
-              (
-                head,
-                bytes
-              ) =>
-                CompletableFuture
-                  .completedFuture[java.util.concurrent.Flow.Publisher[ResponsePart]](
-                    new HeadFirstPublisher[ResponsePart, java.nio.ByteBuffer](
-                      head,
-                      bytes,
-                      buffer => ResponseChunk(Bytes.fromByteBuffer(buffer))
-                    )
-                  )
-            },
-            mapStreamError(site, endPoint)
-          )
-        }
-      )
+    FromCursor[ResponsePart](
+      ctx =>
+        new JdkResponsePartCursor(
+          site,
+          method,
+          endPoint,
+          endPointParam,
+          params,
+          body,
+          extraHeaders,
+          acceptable,
+          ctx
+        ),
+      "jdk-response-parts"
     )
+
+  private final class JdkResponsePartCursor(
+    site: SiteBinding,
+    method: String,
+    endPoint: String,
+    endPointParam: Option[String],
+    params: Seq[(String, Option[Any])],
+    body: RequestBody,
+    extraHeaders: Seq[(String, String)],
+    acceptable: Int => Boolean,
+    ctx: RunContext
+  ) extends Cursor[ResponsePart] {
+
+    private val lock = new Object
+    private val headPromise = Promise[Option[ResponsePart]]()
+    private val handler = new CancellablePublisherHandler
+
+    // guarded by `lock`
+    private var cancelled = false
+    private var headAsked = false
+    private var bodyDone = false
+    private var bodyPublisher: java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer] = _
+    private var bodyCursor: Cursor[java.nio.ByteBuffer] = _
+    private var activeErrorReader: CompletableFuture[String] = _
+
+    private val sent: CompletableFuture[
+      HttpResponse[java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]]
+    ] =
+      try {
+        val future = withoutLinkageError {
+          val request =
+            streamRequest(site, method, endPoint, endPointParam, params, body, extraHeaders)
+          client.sendAsync(request, handler)
+        }
+        future.whenComplete {
+          (
+            response,
+            error
+          ) =>
+            if (error != null) {
+              val mapped = mapHeadError(site, endPoint)(unwrap(error))
+              if (lock.synchronized(!cancelled)) headPromise.tryFailure(mapped)
+            } else {
+              val head = ResponseHead(response.statusCode(), headersToMap(response), None)
+              if (acceptable(head.code)) {
+                val timed = new IdleTimeoutPublisher(
+                  response.body(),
+                  streamIdleTimeoutMs,
+                  s"no stream data received for $streamIdleTimeoutMs ms"
+                )
+                val bytes = new TransformPublisher(
+                  timed,
+                  () => new StreamTransformers.ByteBufferListFlatten
+                )
+                val bodyPub = new ErrorMappedPublisher(
+                  bytes,
+                  mapStreamError(site, endPoint)
+                )
+                val abortNow = lock.synchronized {
+                  if (cancelled) true
+                  else {
+                    bodyPublisher = bodyPub
+                    false
+                  }
+                }
+                if (abortNow) {
+                  handler.cancel()
+                  headPromise.trySuccess(None)
+                } else
+                  headPromise.trySuccess(Some(head))
+              } else {
+                val bytes = new TransformPublisher(
+                  response.body(),
+                  () => new StreamTransformers.ByteBufferListFlatten
+                )
+                val reader = BoundedBodyReader.utf8(
+                  bytes,
+                  EngineSupport.MaxErrorBodyBytes,
+                  errorBodyReadTimeoutMs
+                )
+                val abortNow = lock.synchronized {
+                  if (cancelled) true
+                  else {
+                    activeErrorReader = reader
+                    false
+                  }
+                }
+                if (abortNow) {
+                  reader.cancel(true)
+                  handler.cancel()
+                  headPromise.trySuccess(None)
+                } else
+                  reader.whenComplete {
+                    (
+                      errorBody,
+                      readError
+                    ) =>
+                      handler.cancel()
+                      val text =
+                        if (readError != null || errorBody == null) "" else errorBody
+                      val deliver = lock.synchronized {
+                        activeErrorReader = null
+                        bodyDone = true
+                        !cancelled
+                      }
+                      if (deliver)
+                        headPromise.trySuccess(Some(head.copy(errorBody = Some(text))))
+                      else
+                        headPromise.trySuccess(None)
+                      ()
+                  }
+              }
+            }
+            ()
+        }
+        future
+      } catch {
+        case NonFatal(e) =>
+          headPromise.tryFailure(e)
+          null
+      }
+
+    override def next(): Future[Option[ResponsePart]] = {
+      val askHead = lock.synchronized {
+        if (headAsked) false
+        else {
+          headAsked = true
+          true
+        }
+      }
+      if (askHead)
+        headPromise.future
+      else {
+        var existing: Cursor[java.nio.ByteBuffer] = null
+        var pubToOpen: java.util.concurrent.Flow.Publisher[java.nio.ByteBuffer] = null
+        var done = false
+        lock.synchronized {
+          if (cancelled || bodyDone) done = true
+          else if (bodyCursor != null) existing = bodyCursor
+          else if (bodyPublisher != null) {
+            pubToOpen = bodyPublisher
+            bodyPublisher = null
+          } else done = true
+        }
+        if (done) Cursors.NoneFuture
+        else {
+          val cursor =
+            if (existing != null) existing
+            else {
+              val opened = SubscriberCursor[java.nio.ByteBuffer](
+                () => pubToOpen,
+                Cursors.BridgeBufferSize,
+                ctx
+              )
+              val cancelNow = lock.synchronized {
+                if (cancelled) true
+                else {
+                  bodyCursor = opened
+                  false
+                }
+              }
+              if (cancelNow) {
+                opened.cancel()
+                return Cursors.NoneFuture
+              }
+              opened
+            }
+          cursor.next().map(_.map(buf => ResponseChunk(Bytes.fromByteBuffer(buf))))(Trampoline)
+        }
+      }
+    }
+
+    override def cancel(): Unit = {
+      var reader: CompletableFuture[String] = null
+      var cursor: Cursor[java.nio.ByteBuffer] = null
+      val first = lock.synchronized {
+        if (cancelled) false
+        else {
+          cancelled = true
+          bodyDone = true
+          bodyPublisher = null
+          reader = activeErrorReader
+          activeErrorReader = null
+          cursor = bodyCursor
+          bodyCursor = null
+          true
+        }
+      }
+      if (first) {
+        headPromise.trySuccess(None)
+        handler.cancel()
+        if (sent != null) sent.cancel(true)
+        if (reader != null) reader.cancel(true)
+        if (cursor != null) cursor.cancel()
+      }
+    }
+  }
+
+  private def mapHeadError(
+    site: SiteBinding,
+    endPoint: String
+  )(
+    e: Throwable
+  ): Throwable = {
+    val label = serviceAndEndpoint(site, Some(endPoint))
+    val defaultPF = JdkWSClientEngine.defaultRecoverErrors(label)
+    if (defaultPF.isDefinedAt(e))
+      try {
+        defaultPF(e)
+        e
+      } catch {
+        case NonFatal(normalized) => normalized
+      }
+    else e
+  }
 
   private def streamRequest(
     site: SiteBinding,
@@ -528,7 +745,8 @@ final class JdkWSClientEngine private[ws] (
   // carries a bounded diagnostic of the body and the body is empty. Only the failures of the
   // request that was sent come through the publisher (a request that cannot be built throws:
   // the caller's DeferredPublisher signals that exception itself). A cancel before the head
-  // cancels the exchange (aborted on Java 16+); after it, the body
+  // cancels the exchange (aborted at once on Java 16+, on head arrival on Java 11 via
+  // CancellablePublisherHandler) and cancels any in-flight BoundedBodyReader
   private def sendForStream[T](
     request: HttpRequest,
     acceptable: Int => Boolean
@@ -541,42 +759,70 @@ final class JdkWSClientEngine private[ws] (
     type Body = java.util.concurrent.Flow.Publisher[java.util.List[java.nio.ByteBuffer]]
     type Published = java.util.concurrent.Flow.Publisher[T]
 
-    val sent = client.sendAsync(request, BodyHandlers.ofPublisher())
+    val handler = new CancellablePublisherHandler
+    val earlyCancelled = new AtomicBoolean(false)
+    val activeErrorReader = new AtomicReference[CompletableFuture[String]]()
+
+    val sent = client.sendAsync(request, handler)
     val published = sent.thenCompose[Published](
       new java.util.function.Function[HttpResponse[Body], CompletionStage[Published]] {
         override def apply(response: HttpResponse[Body]): CompletionStage[Published] = {
           val head = ResponseHead(response.statusCode(), headersToMap(response), None)
-          val bytes = new TransformPublisher(
-            response.body(),
-            () => new StreamTransformers.ByteBufferListFlatten
-          )
 
-          if (acceptable(head.code))
-            publisher(
-              head,
-              new IdleTimeoutPublisher(
-                bytes,
-                streamIdleTimeoutMs,
-                s"no stream data received for $streamIdleTimeoutMs ms"
-              )
+          if (acceptable(head.code)) {
+            val timed = new IdleTimeoutPublisher(
+              response.body(),
+              streamIdleTimeoutMs,
+              s"no stream data received for $streamIdleTimeoutMs ms"
             )
-          else
-            BoundedBodyReader
-              .utf8(bytes, EngineSupport.MaxErrorBodyBytes, errorBodyReadTimeoutMs)
-              .thenCompose[Published](
-                new java.util.function.Function[String, CompletionStage[Published]] {
-                  override def apply(errorBody: String): CompletionStage[Published] =
-                    publisher(
-                      head.copy(errorBody = Some(errorBody)),
-                      HeadFirstPublisher.empty[java.nio.ByteBuffer]
-                    )
+            val bytes = new TransformPublisher(
+              timed,
+              () => new StreamTransformers.ByteBufferListFlatten
+            )
+            publisher(head, bytes)
+          } else {
+            val bytes = new TransformPublisher(
+              response.body(),
+              () => new StreamTransformers.ByteBufferListFlatten
+            )
+            val reader = BoundedBodyReader.utf8(
+              bytes,
+              EngineSupport.MaxErrorBodyBytes,
+              errorBodyReadTimeoutMs
+            )
+            activeErrorReader.set(reader)
+            if (earlyCancelled.get()) {
+              reader.cancel(true)
+              handler.cancel()
+            }
+            reader.thenCompose[Published](
+              new java.util.function.Function[String, CompletionStage[Published]] {
+                override def apply(errorBody: String): CompletionStage[Published] = {
+                  activeErrorReader.compareAndSet(reader, null)
+                  handler.cancel()
+                  publisher(
+                    head.copy(errorBody = Some(errorBody)),
+                    CancellablePublisherHandler.emptyPublisher[java.nio.ByteBuffer]
+                  )
                 }
-              )
+              }
+            )
+          }
         }
       }
     )
 
-    new CancellableFuturePublisher[T](published, () => { sent.cancel(true); () })
+    new CancellableFuturePublisher[T](
+      published,
+      () => {
+        earlyCancelled.set(true)
+        handler.cancel()
+        sent.cancel(true)
+        val reader = activeErrorReader.getAndSet(null)
+        if (reader != null) reader.cancel(true)
+        ()
+      }
+    )
   }
 
   // the stream path's form of execRequest's LinkageError case: an exception instead, which the

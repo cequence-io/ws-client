@@ -115,5 +115,16 @@ class CancellableFuturePublisherSpec extends AnyWordSpec with Matchers with Lone
       publisher.subscribe(second)
       second.signals.loneElement should startWith("error")
     }
+
+    "suppress stray onNext signals after cancel" in {
+      val (future, _, recorder) = setUp()
+      val upstream = new Upstream
+      future.complete(upstream)
+      recorder.subscription.request(2)
+      upstream.subscriber.onNext(1)
+      recorder.subscription.cancel()
+      upstream.subscriber.onNext(2)
+      recorder.signals shouldBe Seq("next 1")
+    }
   }
 }

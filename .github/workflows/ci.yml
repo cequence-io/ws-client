@@ -82,6 +82,10 @@ jobs:
       - uses: sbt/setup-sbt@v1
       - name: Engines in a JVM whose TLS cannot start (Scala 2.13)
         run: sbt -Dwsclient.brokenTls.javaHome="$JAVA_HOME_${{ matrix.java }}_X64" 'testOnly *BrokenTlsSpec'
+      # guard Java 11 java.net.http stream cancellation (JDK-8245462 is Java 16+)
+      - name: JDK engine tests on Java 11 (Scala 2.13)
+        if: matrix.java == 11
+        run: JAVA_HOME="$JAVA_HOME_11_X64" PATH="$JAVA_HOME_11_X64/bin:$PATH" sbt ws-client-jdk/test
 
   # beyond the tests: the concurrent stream classes under a model checker
   verification:
