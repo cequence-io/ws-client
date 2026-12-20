@@ -11,8 +11,8 @@ import scala.concurrent.{ExecutionContext, Future}
 /**
  * The body of a non-2xx STREAMING response, read only for the error message: at most
  * `EngineSupport.MaxErrorBodyBytes`, within `within` - so a huge or never-ending error body is
- * neither buffered nor able to stall the stream. Never fails: a failed read yields "" (it must
- * not mask the HTTP status).
+ * neither buffered nor able to stall the stream. Never fails: a failed or timed-out read
+ * yields the bytes received so far (it must not mask the HTTP status).
  */
 private[wsclient] object StreamErrorBody {
 
@@ -24,6 +24,7 @@ private[wsclient] object StreamErrorBody {
     ec: ExecutionContext
   ): Future[String] =
     body
+      .recoverWithRetries(1, { case _ => Source.empty })
       .takeWithin(within)
       .scan(ByteString.empty)(
         (

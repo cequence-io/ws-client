@@ -973,17 +973,17 @@ final class ZioHttpWSClientEngine private[ws] (
           ZIO.succeed((ResponseHead(code, headers, None), response.body.asStream.chunks))
         else
           response.body.asStream
-            .take(EngineSupport.MaxErrorBodyBytes)
+            .take(EngineSupport.MaxErrorBodyBytes.toLong)
+            .catchAll(_ => ZStream.empty)
+            .interruptAfter(errorBodyReadTimeout)
             .runCollect
-            .timeout(errorBodyReadTimeout)
             .map(bytes =>
-              new String(bytes.getOrElse(Chunk.empty).toArray, StandardCharsets.UTF_8)
-            )
-            // a failed diagnostic read must not mask the HTTP status
-            .orElseSucceed("")
-            .map(errorBody =>
               (
-                ResponseHead(code, headers, Some(errorBody)),
+                ResponseHead(
+                  code,
+                  headers,
+                  Some(new String(bytes.toArray, StandardCharsets.UTF_8))
+                ),
                 ZStream.empty: ZStream[Any, Throwable, Chunk[Byte]]
               )
             )

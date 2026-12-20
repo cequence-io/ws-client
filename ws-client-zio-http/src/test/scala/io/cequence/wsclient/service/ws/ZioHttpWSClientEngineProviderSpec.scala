@@ -5,7 +5,6 @@ import io.cequence.wsclient.domain.{
   CequenceWSHttpStatusException,
   CequenceWSTimeoutException,
   CequenceWSUnknownHostException,
-  RichStreamResponse,
   SimpleRichResponse,
   SiteBinding,
   StatusData,
@@ -265,6 +264,8 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
 
       val engine =
         WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+      val arrived = new java.util.concurrent.CountDownLatch(1)
+      val releaseHead = new java.util.concurrent.CountDownLatch(1)
       val aborted = new java.util.concurrent.atomic.AtomicBoolean(false)
       val finished = new java.util.concurrent.CountDownLatch(1)
 
@@ -281,8 +282,9 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
           },
           "/late" -> { exchange =>
             exchange.getRequestBody.readAllBytes()
+            arrived.countDown()
             try {
-              Thread.sleep(1500)
+              releaseHead.await(15, java.util.concurrent.TimeUnit.SECONDS)
               exchange.sendResponseHeaders(200, 0)
               val out = exchange.getResponseBody
               val deadline = System.nanoTime() + 6000000000L
@@ -305,8 +307,8 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
             response <- engine
               .execStreamRichCall(
                 site,
-                "POST",
-                "mcp",
+                endPoint = "mcp",
+                method = "POST",
                 body = io.cequence.wsclient.domain.RequestBody.jsonText("{\"id\":1}")
               )
               .toZIO
@@ -322,23 +324,115 @@ class ZioHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
           plan should startWith("native(zio)")
           body shouldBe "data: {\"id\":1}\n\n"
 
-          // a ZIO timeout interrupts the call before the head: the request is aborted
-          val timedOut: Option[RichStreamResponse] = zio.Unsafe.unsafe { implicit unsafe =>
+          // interrupting the fiber once the server has the request aborts it
+          val interruptBeforeHead = for {
+            fiber <- engine
+              .execStreamRichCall(site, endPoint = "late", method = "GET")
+              .toZIO
+              .fork
+            _ <- zio.ZIO.attemptBlocking(
+              arrived.await(15, java.util.concurrent.TimeUnit.SECONDS)
+            )
+            exit <- fiber.interrupt
+            _ <- zio.ZIO.succeed(releaseHead.countDown())
+          } yield exit
+          val exit = zio.Unsafe.unsafe { implicit unsafe =>
+            Await.result(
+              zio.Runtime.default.unsafe.runToFuture(interruptBeforeHead),
+              30.seconds
+            )
+          }
+          exit.isInterrupted shouldBe true
+          finished.await(15, java.util.concurrent.TimeUnit.SECONDS) shouldBe true
+          aborted.get() shouldBe true
+        }
+      finally engine.close()
+    }
+
+    "preserve partial error body text when a non-acceptable stream stalls or resets" in {
+      import io.cequence.wsclient.stream.ZioInterop._
+      val engine = WSClientEngineRegistry.outputStreamed(
+        TransportSettings(
+          timeouts = Timeouts(requestTimeout = Some(500), readTimeout = Some(500))
+        ),
+        Some(expectedEngineId)
+      )
+      try {
+        // 1) Stalled error body: keep bytes received before errorBodyReadTimeout
+        withServer("/stall503" -> { exchange =>
+          exchange.getRequestBody.readAllBytes()
+          try {
+            exchange.getResponseHeaders.add("Content-Type", "text/plain")
+            exchange.sendResponseHeaders(503, 0)
+            val out = exchange.getResponseBody
+            out.write("partial-stall".getBytes("UTF-8"))
+            out.flush()
+            Thread.sleep(2000)
+            out.close()
+          } catch {
+            case _: java.io.IOException => ()
+          } finally Try(exchange.close())
+        }) { port =>
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          val resp = zio.Unsafe.unsafe { implicit unsafe =>
             Await.result(
               zio.Runtime.default.unsafe.runToFuture(
-                engine
-                  .execStreamRichCall(site, "GET", "late")
-                  .toZIO
-                  .timeout(zio.Duration.fromMillis(300))
+                engine.execStreamRichCall(site, endPoint = "stall503", method = "GET").toZIO
               ),
               30.seconds
             )
           }
-          timedOut shouldBe None
-          finished.await(15, java.util.concurrent.TimeUnit.SECONDS)
-          aborted.get() shouldBe true
+          resp.status.code shouldBe 503
+          resp.status.message shouldBe "partial-stall"
         }
-      finally engine.close()
+
+        // 2) Truncated/reset chunked error body: keep bytes received before premature EOF
+        val server = new java.net.ServerSocket(0)
+        val serverThread = new Thread(
+          new Runnable {
+            override def run(): Unit =
+              try {
+                val socket = server.accept()
+                try {
+                  val in = socket.getInputStream
+                  val buf = new Array[Byte](4096)
+                  in.read(buf)
+                  val out = socket.getOutputStream
+                  val header =
+                    "HTTP/1.1 503 Service Unavailable\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n"
+                  val chunk = "partial-reset"
+                  val chunkFrame = s"${Integer.toHexString(chunk.length)}\r\n$chunk\r\n"
+                  out.write(header.getBytes("UTF-8"))
+                  out.flush()
+                  Thread.sleep(50)
+                  out.write(chunkFrame.getBytes("UTF-8"))
+                  out.flush()
+                  Thread.sleep(100)
+                  // abruptly reset without the terminating 0-length chunk
+                  socket.setSoLinger(true, 0)
+                } finally Try(socket.close())
+              } catch {
+                case _: Throwable => ()
+              }
+          },
+          "zio-http-reset-server"
+        )
+        serverThread.setDaemon(true)
+        serverThread.start()
+        try {
+          val site = SiteBinding(s"http://127.0.0.1:${server.getLocalPort}")
+          val resp = zio.Unsafe.unsafe { implicit unsafe =>
+            Await.result(
+              zio.Runtime.default.unsafe.runToFuture(
+                engine.execStreamRichCall(site, endPoint = "reset503", method = "GET").toZIO
+              ),
+              30.seconds
+            )
+          }
+          resp.status.code shouldBe 503
+          resp.status.message shouldBe "partial-reset"
+        } finally Try(server.close())
+      } finally engine.close()
     }
 
     "fail a call whose response stalls after the headers within the request / read timeout" in {
