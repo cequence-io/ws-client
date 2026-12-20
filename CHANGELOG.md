@@ -8,29 +8,34 @@ Use one version for all ws-client artifacts on a classpath (see
 
 **New**
 
-- **Any method, any body:** `execRich` / `execRichCall` send a request with any of `GET`,
-  `POST`, `PUT`, `PATCH` and `DELETE` and any `RequestBody` - `Json` (any JSON value), `Text`
-  (a string sent as its UTF-8 bytes, unchanged: JSON rendered by another library, a signed
-  payload), `Binary`, or `Empty`. A `DELETE` can carry a body, and a `PATCH` a JSON array. A
-  caller's `Content-Type` wins over the body's default. On every engine and on
-  `WSClientWithEngineBase`. On the engine, `execPATCHBodyRich` / `execPATCHBodyRichCall` join
-  `execPOSTBodyRich` / `execPUTBodyRich`. See [Any method, any body](docs/sites-and-requests.md#any-method-any-body).
+- **Any method, any body:** `execRich` / `execRichCall` send a request with any of `GET`
+  (without a body), `POST`, `PUT`, `PATCH` and `DELETE` and any `RequestBody` - `Json` (any
+  JSON value), `Text` (a string sent as its UTF-8 bytes, unchanged: JSON rendered by another
+  library, a signed payload), `Binary`, or `Empty`. A `DELETE` can carry a body, and a `PATCH`
+  a JSON array. A caller's `Content-Type` wins over the body's default. On every engine and on
+  `WSClientWithEngineBase` (always taking `(endPoint, method)`). On the engine,
+  `execPATCHBodyRich` / `execPATCHBodyRichCall` join `execPOSTBodyRich` / `execPUTBodyRich`.
+  See [Any method, any body](docs/sites-and-requests.md#any-method-any-body).
 - **Status and headers first:** `execStreamRichCall` / `execStreamRich` complete as soon as
   the response head arrived, with a `RichStreamResponse` - status, headers (`header(name)`,
   case-insensitive), and the body as a single-run stream for an acceptable status (by default
   any 2xx; a 404 can be one); for any other status the start of the body is in
-  `status.message`. Cancelling the call before the head aborts the request; on `zio-http` it is
-  native ZIO. A failure before the head goes through the site's `recoverErrors`, as for
-  `execRich`. Streamed by `jdk`, `zio-http`, `pekko-http` and the Play stream engines; on any
-  other engine the response is read whole first. See
+  `status.message`. Cancelling the call before the head aborts the request at once on
+  `zio-http` and `jdk` with Java 16+, and once the head arrives on `jdk` with Java 11 and on
+  the Akka / Pekko engines; on `zio-http` it is native ZIO. A failure before the head goes
+  through the site's `recoverErrors`, as for `execRich`. Streamed by `jdk`, `zio-http`,
+  `pekko-http` and the Play stream engines; on any other engine the response is read whole
+  first. See
   [Status and headers first](docs/streaming.md#status-and-headers-first-execstreamrichcall).
 - **At most N bytes:** `runToBytesPrefix(maxBytes)` / `runToBytesPrefixCall` on a byte stream
   collect at most `maxBytes` and mark the result `truncated` when there was more (the stream is
   cancelled then) - for untrusted bodies, where `runToBytes` would fail.
-- `WSClientEngine.execRich` has a default for engines from elsewhere: it sends what the
-  method-specific calls can express and fails anything else as unsupported. An engine with
-  output streaming from elsewhere serves `execStreamRichCall` buffered (through `execRichCall`)
-  until it implements `responsePartStream`.
+- `WSClientEngine.execRich` has a default for engines from elsewhere: it delegates `GET` /
+  `DELETE` without a body and `POST` / `PUT` with a JSON body to the method-specific calls, and
+  fails anything else as unsupported. An engine with output streaming from elsewhere serves
+  `execStreamRichCall` buffered (through `execRichCall`) until it overrides the public SPI
+  `protected def responsePartStream` (emitting `ResponseHead` and `ResponseChunk` elements of
+  `ResponsePart`).
 
 **Fixes**
 
@@ -38,22 +43,37 @@ Use one version for all ws-client artifacts on a classpath (see
   replaces a `Content-Type` the caller sent (e.g. `application/merge-patch+json`) - the caller's
   wins, as on the other engines.
 - **Behavior change** `pekko-http`: the headers of a `RichResponse` include `Content-Type` and
-  `Content-Length` (pekko-http keeps them on the entity), as on the other engines.
-- `jdk`: cancelling a raw or JSON stream before the response head arrived now cancels the
-  request (on Java 16+ the exchange is aborted at once); before, the request ran on until the
-  head arrived.
-- ZIO: `preflightCall` compiled for ZIO no longer holds its request open when its fiber is
-  interrupted in the instant the first element arrived: the stream reaches the caller's next
-  step or is released (since 1.3.0 it could be lost between the two, rarely). The same for a
-  service's streamed downloads as calls (`execStreamDownloadCall`, `execGETStreamCall`,
-  `execPOSTStreamCall`), on ZIO and - cancelled - on the `Future` interpreter.
+  `Content-Length` (pekko-http keeps them on the entity, and also reports its default
+  `Content-Type: application/octet-stream` for an untyped body and `Content-Length: 0` on a
+  204).
+- **Behavior change** `pekko-http`: a raw, JSON, or download stream receiving a 3xx status now
+  fails with `CequenceWSHttpStatusException` (in 1.3.1 its body was streamed as data, so e.g. a
+  304 completed as an empty stream).
+- `zio-http`, `pekko-http` and the Play stream engines: when a stream fails with a non-2xx
+  status, the exception keeps the part of the error body that arrived before the connection was
+  reset (on `zio-http` also before the body stalled), as on `jdk`; before, that text was lost.
+- `jdk`: cancelling a raw or JSON stream before the response head arrived aborts the request at
+  once on Java 16+; before, it ran on until the head arrived (as it still does on Java 11).
+  Cancelling one while the body of an error response is read aborts the request too, instead of
+  up to 10 s later. An error response no longer leaves a timer behind for up to 10 s.
+- `preflightCall`, and a service's streamed downloads as calls (`execStreamDownloadCall`,
+  `execGETStreamCall`, `execPOSTStreamCall`), no longer leave their request open when they are
+  cancelled or interrupted in the instant the first element arrives: the stream reaches the
+  caller's next step or is released. On ZIO and on the `Future` interpreter, with every
+  streaming engine (since 1.3.0 the stream could be lost between the two, rarely).
+
+**Verification**
+
+- Three new TLA+ specifications (`CallPreflightHandover`, `ZioHandOver`, `JdkStreamCancel`)
+  with 9 configurations and 10 seeded-bug mutants, plus 3 new Lincheck scenarios in
+  `PreflightModelCheck` and a deterministic step-by-step interruption spec for Akka/Pekko
+  `SourceLeaf` on ZIO (`SourceLeafZioHandOverSpec`).
 
 **Performance**
 
-- `zio-http`: a body chunk reaches a non-ZIO consumer without a copy; a raw stream's chunks
-  pass through no per-chunk step.
-- `runToBytes` / `runToBytesPrefix` never allocate more than their limit, and a body that fills
-  the limit exactly is not copied again.
+- `zio-http`: a body chunk reaches a non-ZIO consumer without a copy.
+- `runToBytes` / `runToBytesPrefix` never grow their buffer beyond the limit, and a body that
+  fills the limit exactly is not copied again.
 
 ## 1.3.1 (2026-12-04) - post-quantum TLS
 
