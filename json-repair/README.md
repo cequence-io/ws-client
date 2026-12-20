@@ -7,7 +7,7 @@ Acknowledgement to the original author [mangiucugna](https://github.com/mangiucu
 Note that we aimed to convert the original code to Scala "one-to-one" (as of March 6th 2025) hence the code is in essence procedural
 and might not be idiomatic Scala.
 
-Note that all the tests (around 150) from the original Python library with some additional ones have been ported to Scala and are passing! See [here](/src/test/scala/io/cequence/jsonrepair/JsonRepairSpec.scala)
+Note that all the tests (around 150) from the original Python library with some additional ones have been ported to Scala and are passing! See [here](src/test/scala/io/cequence/jsonrepair/JsonRepairSpec.scala)
 
 ## Features
 
