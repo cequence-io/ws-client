@@ -657,7 +657,7 @@ class PekkoHttpWSClientEngine(
     bodyParams: Seq[(String, Option[JsValue])],
     extraHeaders: Seq[(String, String)]
   ): Source[ByteString, NotUsed] = {
-    val httpMethod = requestMethod(method.toUpperCase(java.util.Locale.ROOT))
+    val httpMethod = requestMethod(method)
 
     val entity: RequestEntity =
       if (bodyParams.nonEmpty) jsonEntity(toJsBodyObject(bodyParams)) else HttpEntity.Empty
@@ -809,7 +809,9 @@ class PekkoHttpWSClientEngine(
   /////////
 
   private def requestMethod(method: String): HttpMethod =
-    HttpMethods.getForKey(method).getOrElse(HttpMethod.custom(method))
+    HttpMethods
+      .getForKey(method.toUpperCase(java.util.Locale.ROOT))
+      .getOrElse(HttpMethod.custom(method))
 
   // an `execRich` body: JSON as every JSON body; text and bytes unchanged, with their type (a
   // caller-provided Content-Type replaces it in buildRequest)

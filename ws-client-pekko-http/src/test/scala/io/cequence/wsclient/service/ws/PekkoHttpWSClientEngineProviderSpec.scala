@@ -924,5 +924,30 @@ class PekkoHttpWSClientEngineProviderSpec extends AnyWordSpec with Matchers {
         engine.close()
       }
     }
+
+    "preserve the exact casing of a custom HTTP method on raw streams while upper-casing standard ones" in {
+      val methodsSeen = new java.util.concurrent.CopyOnWriteArrayList[String]()
+      withServer("/custom" -> { exchange =>
+        exchange.getRequestBody.readAllBytes()
+        methodsSeen.add(exchange.getRequestMethod)
+        respond(exchange, 200, "ok", "text/plain")
+      }) { port =>
+        val engine =
+          WSClientEngineRegistry.outputStreamed(TransportSettings(), Some(expectedEngineId))
+        try {
+          val site = SiteBinding(s"http://127.0.0.1:$port")
+          Await
+            .result(
+              engine.execRawAsyncStream(site, "custom", "Notify").runToBytes(),
+              10.seconds
+            )
+            .utf8String shouldBe "ok"
+          Await
+            .result(engine.execRawAsyncStream(site, "custom", "post").runToBytes(), 10.seconds)
+            .utf8String shouldBe "ok"
+          methodsSeen.toArray.toList shouldBe List("Notify", "POST")
+        } finally engine.close()
+      }
+    }
   }
 }
