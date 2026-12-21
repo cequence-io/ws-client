@@ -4,7 +4,7 @@ Release notes of ws-client, newest first. **Behavior change** marks what existin
 Use one version for all ws-client artifacts on a classpath (see
 [Compatibility and upgrading](docs/compatibility.md)).
 
-## 1.4.0 (unreleased)
+## 1.4.0 (2026-12-21) - any method, any body; status and headers first
 
 **New**
 
