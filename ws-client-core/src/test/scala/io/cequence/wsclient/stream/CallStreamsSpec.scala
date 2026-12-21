@@ -489,7 +489,10 @@ class CallStreamsSpec extends AnyWordSpec with Matchers with StreamTestSupport {
             cursorCancelled.get shouldBe 0
             NeutralRunner.discardPreflighted(s)
           case scala.util.Failure(_) =>
-            if (opened.get > 0) cursorCancelled.get should be >= 1
+            // the cursor may be cancelled just after the result failed: a cancel that comes
+            // while the cursor opens fails the result at once, and the opening task cancels
+            // the cursor when it sees the cancel
+            eventually(if (opened.get > 0) cursorCancelled.get should be >= 1)
         }
       }
 
