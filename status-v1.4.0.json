@@ -1,0 +1,10 @@
+{
+  "scanned": "v1.4.0",
+  "date": "2026-12-26",
+  "artifacts": 230,
+  "newAdvisories": 0,
+  "accepted": 8,
+  "byStatus": {
+    "unreachable": 8
+  }
+}
